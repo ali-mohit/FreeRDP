@@ -80,6 +80,76 @@ int freerdp_channels_process_pending_messages(freerdp* instance)
 	return 1;
 }
 
+/* There is no display: keep the handle mapping of the Xlib context in a small table. */
+static struct
+{
+	XID handle;
+	XContext context;
+	XPointer data;
+} handleContexts[4];
+
+int XSaveContext(Display* display, XID rid, XContext context, const char* data)
+{
+	WINPR_UNUSED(display);
+	size_t slot = ARRAYSIZE(handleContexts);
+	for (size_t i = 0; i < ARRAYSIZE(handleContexts); i++)
+	{
+		if (handleContexts[i].data && (handleContexts[i].handle == rid) &&
+		    (handleContexts[i].context == context))
+		{
+			slot = i;
+			break;
+		}
+		if (!handleContexts[i].data && (slot == ARRAYSIZE(handleContexts)))
+			slot = i;
+	}
+	if (slot == ARRAYSIZE(handleContexts))
+		return XCNOMEM;
+	handleContexts[slot].handle = rid;
+	handleContexts[slot].context = context;
+	handleContexts[slot].data = WINPR_CAST_CONST_PTR_AWAY(data, XPointer);
+	return 0;
+}
+
+int XFindContext(Display* display, XID rid, XContext context, XPointer* data)
+{
+	WINPR_UNUSED(display);
+	for (size_t i = 0; i < ARRAYSIZE(handleContexts); i++)
+	{
+		if (handleContexts[i].data && (handleContexts[i].handle == rid) &&
+		    (handleContexts[i].context == context))
+		{
+			*data = handleContexts[i].data;
+			return 0;
+		}
+	}
+	return XCNOENT;
+}
+
+int XDeleteContext(Display* display, XID rid, XContext context)
+{
+	WINPR_UNUSED(display);
+	for (size_t i = 0; i < ARRAYSIZE(handleContexts); i++)
+	{
+		if (handleContexts[i].data && (handleContexts[i].handle == rid) &&
+		    (handleContexts[i].context == context))
+		{
+			handleContexts[i].handle = 0;
+			handleContexts[i].context = 0;
+			handleContexts[i].data = nullptr;
+			return 0;
+		}
+	}
+	return XCNOENT;
+}
+
+/* Fixture windows are mapped like xf_AppWindowCreate maps its managed handles. */
+static BOOL map_window_handle(xfContext* xfc, xfAppWindow* window)
+{
+	return XSaveContext(xfc->display, window->handle, xfc->xfRail->windowContext,
+	                    (const char*)window) == 0;
+}
+
 void XSetWMNormalHints(Display* display, Window window, XSizeHints* hints)
 {
 	WINPR_UNUSED(display);
@@ -527,9 +597,10 @@ out:
 
 static BOOL test_server_reconciliation(xfContext* xfc, XConfigureEvent* event)
 {
-
 	/* Execute the registered server callback: successive surface sizes must all
-	 * apply, including the initial title strip and its immediate expansion. */
+	 * apply, including the initial title strip and its immediate expansion. A
+	 * server size is not reported back as a client move. */
+	const unsigned movesBefore = moves;
 	const WINDOW_ORDER_INFO info = { .windowId = appWindow.windowId,
 		                             .fieldFlags = WINDOW_ORDER_FIELD_WND_SIZE };
 	const UINT32 sizes[][2] = { { 395, 375 }, { 381, 368 }, { 122, 32 }, { 409, 382 } };
@@ -541,6 +612,7 @@ static BOOL test_server_reconciliation(xfContext* xfc, XConfigureEvent* event)
 		CHECK(appWindow.windowWidth == sizes[i][0] && appWindow.windowHeight == sizes[i][1]);
 		CHECK(appWindow.width == (int)sizes[i][0] && appWindow.height == (int)sizes[i][1]);
 	}
+	CHECK(moves == movesBefore);
 
 	/* The local-move final report must use the confirmed synthetic snapshot.
 	 * Keyboard completion needs no pointer query (and this test has no X server). */
@@ -1320,6 +1392,7 @@ static BOOL test_connection_move_owner(xfContext* xfc)
 	pointerMask = Button1Mask;
 	CHECK(HashTable_Insert(xfc->xfRail->windows, &other.windowId, &other));
 	inserted = TRUE;
+	CHECK(map_window_handle(xfc, &other));
 	const unsigned inputsBefore = inputSequence;
 	const unsigned before = releases;
 	const unsigned movesBefore = moves;
@@ -1436,6 +1509,7 @@ static BOOL test_connection_move_owner(xfContext* xfc)
 	}
 	HashTable_ValueObject(xfc->xfRail->windows)->fnObjectFree = nullptr;
 	HashTable_Remove(xfc->xfRail->windows, &other.windowId);
+	(void)XDeleteContext(xfc->display, other.handle, xfc->xfRail->windowContext);
 	return TRUE;
 out:
 	changingAttributes = FALSE;
@@ -1444,6 +1518,7 @@ out:
 	{
 		HashTable_ValueObject(xfc->xfRail->windows)->fnObjectFree = nullptr;
 		HashTable_Remove(xfc->xfRail->windows, &other.windowId);
+		(void)XDeleteContext(xfc->display, other.handle, xfc->xfRail->windowContext);
 	}
 	return FALSE;
 }
@@ -1866,6 +1941,26 @@ out:
 	return FALSE;
 }
 
+/* Use the same event/timeout protocol as the client loop. A queue notification
+ * is not itself a deadline: an early wake must recompute the remaining wait. */
+static BOOL wait_geometry_deadline(xfContext* xfc, DWORD limit)
+{
+	const UINT64 start = GetTickCount64();
+	for (;;)
+	{
+		const UINT64 elapsed = GetTickCount64() - start;
+		if (elapsed >= limit)
+			return FALSE;
+		const DWORD remaining = limit - (DWORD)elapsed;
+		const DWORD timeout = xf_rail_geometry_timeout(xfc, remaining);
+		if (timeout == 0)
+			return TRUE;
+		const HANDLE event = xf_rail_geometry_event(xfc);
+		if (!event || WaitForSingleObject(event, timeout) == WAIT_FAILED)
+			return FALSE;
+	}
+}
+
 static BOOL test_state_transition_deadline(xfContext* xfc)
 {
 	appWindow.local_move.state = LMS_NOT_ACTIVE;
@@ -1887,7 +1982,7 @@ static BOOL test_state_transition_deadline(xfContext* xfc)
 	xf_rail_cancel_geometry(xfc, &appWindow);
 	xf_rail_begin_state_transition(xfc, &appWindow);
 	CHECK(appWindow.stateGeometryPending);
-	CHECK(WaitForSingleObject(xfc->xfRail->geometryTimer, 1000) == WAIT_OBJECT_0);
+	CHECK(wait_geometry_deadline(xfc, 1000));
 	xf_rail_flush_configure_geometry(xfc);
 	CHECK(!appWindow.stateGeometryPending && moves == before + 1);
 	CHECK(appWindow.x == rootX && appWindow.width == currentWidth);
@@ -1958,8 +2053,7 @@ static BOOL test_reply_before_tile(xfContext* xfc)
 	CHECK(xf_rail_update_configure_geometry(xfc, &appWindow, &tile));
 	CHECK(apply_server_update(&xfc->common.context, &info, &reply));
 	CHECK(appWindow.x == 993 && appWindow.y == 32);
-	const HANDLE event = xf_rail_geometry_event(xfc);
-	CHECK(event && WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
+	CHECK(wait_geometry_deadline(xfc, 1000));
 	xf_rail_flush_configure_geometry(xfc);
 	CHECK(moves == before + 1);
 	return TRUE;
@@ -2015,7 +2109,7 @@ static BOOL test_late_reply_before_tile(xfContext* xfc)
 				/* No second server reply or input can rescue the completion. */
 				for (unsigned i = 0; i < 4 && moves == before; i++)
 				{
-					CHECK(WaitForSingleObject(xf_rail_geometry_event(xfc), 1000) == WAIT_OBJECT_0);
+					CHECK(wait_geometry_deadline(xfc, 1000));
 					xf_rail_flush_configure_geometry(xfc);
 				}
 				CHECK(moves == before + 1);
@@ -2066,6 +2160,7 @@ static void reset_completion_fixture(xfContext* xfc, UINT64 age)
 	appWindow.windowHeight = 1168;
 	appWindow.completionGeometry =
 	    (xfWindowGeometry){ .x = 1668, .y = 389, .width = 927, .height = 1168 };
+	appWindow.supersededGeometry = appWindow.completionGeometry;
 }
 
 static BOOL test_completed_server_move(xfContext* xfc)
@@ -2170,7 +2265,7 @@ static BOOL test_late_tile_delivery(xfContext* xfc)
 		/* Judge the late tile itself, not an earlier ownership/duplicate check. */
 		for (unsigned wait = 0; wait < 4 && moves == before; wait++)
 		{
-			if (WaitForSingleObject(xf_rail_geometry_event(xfc), 80) == WAIT_OBJECT_0)
+			if (wait_geometry_deadline(xfc, 80))
 				xf_rail_flush_configure_geometry(xfc);
 		}
 		const BOOL deliveredLateTile =
@@ -2180,6 +2275,127 @@ static BOOL test_late_tile_delivery(xfContext* xfc)
 	return TRUE;
 out:
 	return FALSE;
+}
+
+static BOOL test_resized_tile_late_reply(xfContext* xfc)
+{
+	/* The WM restores a tiled window while it is dragged, then tiles it again
+	 * after the release. The reply to the reported drag bounds arrives last. */
+	for (unsigned mode = 0; mode < 3; mode++)
+	{
+		const BOOL adjusted = mode == 1;
+		const BOOL tileReported = mode == 2;
+		reset_completion_fixture(xfc, 10);
+		xfc->focused = FALSE;
+		appWindow.local_move.state = LMS_TERMINATING;
+		appWindow.windowOffsetX = -339;
+		appWindow.windowOffsetY = 585;
+		appWindow.x = -251;
+		appWindow.y = 576;
+		appWindow.width = 774;
+		appWindow.height = 624;
+		appWindow.completionGeometry =
+		    (xfWindowGeometry){ .x = -251, .y = 576, .width = 774, .height = 624 };
+		appWindow.supersededGeometry = appWindow.completionGeometry;
+		appWindow.completionGeometryReported = TRUE;
+		xf_rail_schedule_geometry(xfc, &appWindow, 0);
+		const XConfigureEvent tile = {
+			.send_event = True, .x = 66, .y = 32, .width = 927, .height = 1168
+		};
+		CHECK(xf_rail_update_configure_geometry(xfc, &appWindow, &tile));
+		const unsigned before = moves;
+		const unsigned beforeRequests = xMoves;
+		if (tileReported)
+		{
+			/* A slow server: the tile is reported before the reply arrives. */
+			appWindow.localMoveGeometryTime -= 50ULL * 1000000ULL;
+			(void)xf_rail_adjust_position(xfc, &appWindow, nullptr);
+			CHECK(moves == before + 1);
+		}
+		const WINDOW_ORDER_INFO info = { .windowId = appWindow.windowId,
+			                             .fieldFlags = WINDOW_ORDER_FIELD_WND_OFFSET |
+			                                           WINDOW_ORDER_FIELD_WND_SIZE };
+		WINDOW_STATE_ORDER reply = { .windowOffsetX = -251,
+			                         .windowOffsetY = 576,
+			                         .windowWidth = adjusted ? 780 : 774,
+			                         .windowHeight = 624 };
+		CHECK(apply_server_update(&xfc->common.context, &info, &reply));
+		CHECK(appWindow.windowWidth == reply.windowWidth && appWindow.windowHeight == 624);
+		if (adjusted)
+		{
+			/* Not an echo of the report: the server size stays authoritative. */
+			CHECK(xMoves == beforeRequests + 1 && appWindow.width == 780);
+			continue;
+		}
+		const BOOL keptTile = xMoves == beforeRequests && appWindow.x == 66 && appWindow.y == 32 &&
+		                      appWindow.width == 927 && appWindow.height == 1168;
+		CHECK(keptTile);
+		for (unsigned wait = 0; wait < 4 && moves == before; wait++)
+		{
+			CHECK(wait_geometry_deadline(xfc, 1000));
+			xf_rail_flush_configure_geometry(xfc);
+		}
+		CHECK(moves == before + 1 && lastMove.left == 66 && lastMove.top == 32);
+		CHECK(lastMove.right == 66 + 927 && lastMove.bottom == 32 + 1168);
+		reply.windowOffsetX = 66;
+		reply.windowOffsetY = 32;
+		reply.windowWidth = 927;
+		reply.windowHeight = 1168;
+		CHECK(apply_server_update(&xfc->common.context, &info, &reply));
+		appWindow.localMoveGeometryTime = winpr_GetTickCount64NS() - 1001ULL * 1000000ULL;
+		(void)xf_rail_adjust_position(xfc, &appWindow, nullptr);
+		CHECK(!appWindow.localMoveGeometryTime && moves == before + 1);
+		CHECK(xMoves == beforeRequests && appWindow.width == 927 && appWindow.height == 1168);
+	}
+	return TRUE;
+out:
+	return FALSE;
+}
+
+static BOOL reply_during_request(xfContext* xfc, BOOL settling)
+{
+	/* A WM can tile in two steps without a gesture: move first, then resize.
+	 * Both are reported; the reply to the first still has the old size. */
+	reset_completion_fixture(xfc, 0);
+	appWindow.localMoveGeometryTime = settling ? winpr_GetTickCount64NS() : 0;
+	appWindow.x = 66;
+	appWindow.y = 32;
+	appWindow.windowOffsetX = 307;
+	appWindow.windowOffsetY = 266;
+	appWindow.windowWidth = 979;
+	appWindow.windowHeight = 512;
+	const unsigned before = moves;
+	const WINDOW_ORDER_INFO info = { .windowId = appWindow.windowId,
+		                             .fieldFlags = WINDOW_ORDER_FIELD_WND_OFFSET |
+		                                           WINDOW_ORDER_FIELD_WND_SIZE };
+	WINDOW_STATE_ORDER reply = {
+		.windowOffsetX = 66, .windowOffsetY = 32, .windowWidth = 979, .windowHeight = 512
+	};
+	rdpContext* context = &xfc->common.context;
+	CHECK(context->update->window->WindowUpdate(context, &info, &reply));
+	CHECK(appWindow.windowGeometryPending && appWindow.requestedGeometry.width == 979);
+	/* The current bounds already match, but the request in flight does not. */
+	reply.windowWidth = 927;
+	reply.windowHeight = 1168;
+	CHECK(context->update->window->WindowUpdate(context, &info, &reply));
+	const BOOL replaced =
+	    appWindow.requestedGeometry.width == 927 && appWindow.requestedGeometry.height == 1168;
+	CHECK(replaced);
+	CHECK(acknowledge_window_request(xfc));
+	CHECK(!appWindow.windowGeometryPending && appWindow.x == 66 && appWindow.y == 32);
+	CHECK(appWindow.width == (INT64)appWindow.windowWidth &&
+	      appWindow.height == (INT64)appWindow.windowHeight);
+	(void)xf_rail_adjust_position(xfc, &appWindow, nullptr);
+	CHECK(moves == before);
+	return TRUE;
+out:
+	return FALSE;
+}
+
+static BOOL test_reply_during_request(xfContext* xfc)
+{
+	/* The same replies can also follow a gesture which is still settling. */
+	return reply_during_request(xfc, FALSE) && reply_during_request(xfc, TRUE);
 }
 
 static BOOL test_keyboard_completion_error(xfContext* xfc)
@@ -2348,22 +2564,24 @@ static BOOL test_owned_geometry_deadline(xfContext* xfc)
 	const unsigned before = moves;
 	xfc->focused = TRUE;
 	/* Construct the wait set BEFORE another thread queues any geometry. The
-	 * idle timer must already be watched; no X or network event will wake us. */
+	 * idle event must already be watched; no X or network event will wake us. */
 	HANDLE handles[] = { idle, xf_rail_geometry_event(xfc) };
 	const DWORD count = handles[1] ? 2 : 1;
+	CHECK(count == 2 && xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE);
 	thread = CreateThread(nullptr, 0, enqueue_idle_geometry, xfc, 0, nullptr);
 	CHECK(thread);
 	CHECK(WaitForMultipleObjects(count, handles, FALSE, 1000) == WAIT_OBJECT_0 + 1);
 	CHECK(WaitForSingleObject(thread, 1000) == WAIT_OBJECT_0);
+	CHECK(wait_geometry_deadline(xfc, 1000));
 	xf_rail_flush_configure_geometry(xfc);
 	CHECK(moves == before + 1 && appWindow.localMoveGeometryTime == 0);
 	xf_rail_schedule_geometry(xfc, &appWindow, 20);
 	xf_rail_cancel_geometry(xfc, &appWindow);
-	CHECK(xf_rail_geometry_event(xfc) == xfc->xfRail->geometryTimer);
-	/* Cancel may leave an already signalled timer readable. It must not
-	 * resurrect cancelled work, even if the loop receives that stale wake. */
-	const DWORD cancelled = WaitForSingleObject(xfc->xfRail->geometryTimer, 60);
-	CHECK(cancelled == WAIT_TIMEOUT || cancelled == WAIT_OBJECT_0);
+	CHECK(xf_rail_geometry_event(xfc) == xfc->xfRail->geometryEvent);
+	/* A cancelled notification is consumed by the next deadline snapshot.
+	 * Neither the stale wake nor a flush may resurrect work or spin. */
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE);
+	CHECK(WaitForSingleObject(handles[1], 60) == WAIT_TIMEOUT);
 	xf_rail_flush_configure_geometry(xfc);
 	CHECK(moves == before + 1);
 	CHECK(!xfc->xfRail->geometryPending && !appWindow.geometryQueued);
@@ -2376,6 +2594,103 @@ out:
 	}
 	if (idle)
 		CloseHandle(idle);
+	return result;
+}
+
+static BOOL test_geometry_wait_timeout(xfContext* xfc)
+{
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	const HANDLE event = xf_rail_geometry_event(xfc);
+	CHECK(event);
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE);
+	CHECK(xf_rail_geometry_timeout(xfc, 17) == 17);
+	CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+	xf_rail_schedule_geometry(xfc, &appWindow, 1000);
+	CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
+	CHECK(xf_rail_geometry_timeout(xfc, 17) == 17);
+	/* Merely observing future work, or flushing before it is due, must not
+	 * keep the wake event readable and turn the client loop into a poller. */
+	for (unsigned i = 0; i < 20; i++)
+	{
+		xf_rail_flush_configure_geometry(xfc);
+		CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+	}
+	/* The caller's floatbar timeout, including a due-now frame, wins. */
+	CHECK(xf_rail_geometry_timeout(xfc, 0) == 0);
+	CHECK(xf_rail_geometry_timeout(xfc, 17) == 17);
+	appWindow.geometryDeadline = winpr_GetTickCount64NS() + 123456789ULL;
+	const UINT64 before = winpr_GetTickCount64NS();
+	const DWORD timeout = xf_rail_geometry_timeout(xfc, INFINITE);
+	const UINT64 after = winpr_GetTickCount64NS();
+	const UINT64 minRemaining =
+	    appWindow.geometryDeadline > after ? appWindow.geometryDeadline - after : 0;
+	const UINT64 maxRemaining = appWindow.geometryDeadline - before;
+	CHECK(timeout >= minRemaining / 1000000ULL + (minRemaining % 1000000ULL != 0));
+	CHECK(timeout <= maxRemaining / 1000000ULL + (maxRemaining % 1000000ULL != 0));
+	appWindow.geometryDeadline = UINT64_MAX;
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE - 1);
+	appWindow.geometryDeadline = 0;
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == 0);
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE);
+	CHECK(WaitForSingleObject(event, 10) == WAIT_TIMEOUT);
+	return TRUE;
+out:
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	return FALSE;
+}
+
+static BOOL test_geometry_desktop_mode_wait(xfContext* xfc)
+{
+	/* A server can leave RemoteApp mode (non-monitored desktop, logon error info)
+	 * while window geometry is queued. The client loop services that work only
+	 * in RemoteApp mode, so a due deadline must not keep its wait at zero. */
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	xf_rail_schedule_geometry(xfc, &appWindow, 0);
+	xfc->remote_app = FALSE;
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE);
+	CHECK(xf_rail_geometry_timeout(xfc, 17) == 17);
+	/* The work is kept and is due as soon as RemoteApp mode resumes. */
+	CHECK(appWindow.geometryQueued);
+	xfc->remote_app = TRUE;
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == 0);
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	return TRUE;
+out:
+	xfc->remote_app = TRUE;
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	return FALSE;
+}
+
+static BOOL test_geometry_earlier_deadline(xfContext* xfc)
+{
+	BOOL result = FALSE;
+	HANDLE thread = nullptr;
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	const HANDLE event = xf_rail_geometry_event(xfc);
+	CHECK(event);
+	xf_rail_schedule_geometry(xfc, &appWindow, 1000);
+	const DWORD original = xf_rail_geometry_timeout(xfc, INFINITE);
+	CHECK(original > 20 && original <= 1000);
+	/* Queue an earlier deadline AFTER the wait set and timeout snapshot.
+	 * A wake is required; a cached timeout alone would wait the full second. */
+	thread = CreateThread(nullptr, 0, enqueue_idle_geometry, xfc, 0, nullptr);
+	CHECK(thread);
+	CHECK(WaitForSingleObject(event, 500) == WAIT_OBJECT_0);
+	CHECK(WaitForSingleObject(thread, 1000) == WAIT_OBJECT_0);
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) <= 20);
+	CHECK(wait_geometry_deadline(xfc, 1000));
+	xf_rail_cancel_geometry(xfc, &appWindow);
+	CHECK(xf_rail_geometry_timeout(xfc, INFINITE) == INFINITE);
+	CHECK(WaitForSingleObject(event, 10) == WAIT_TIMEOUT);
+	result = TRUE;
+out:
+	if (thread)
+	{
+		(void)WaitForSingleObject(thread, INFINITE);
+		CloseHandle(thread);
+	}
+	xf_rail_cancel_geometry(xfc, &appWindow);
 	return result;
 }
 
@@ -2841,7 +3156,7 @@ static BOOL test_context_lifecycle(xfContext* xfc)
 	CHECK(xf_rail_handle_local_move(&other, ButtonRelease, Button1, TRUE, 0, 0, &handled));
 	CHECK(!handled && xf_rail_check_local_move(&other));
 #if defined(__linux__)
-	/* timerfd is allocated by the first arm. Exhaust descriptors only for
+	/* The wake event needs a descriptor. Exhaust descriptors only for
 	 * initialization, then restore the limit before checking failure cleanup. */
 	struct rlimit original = WINPR_C_ARRAY_INIT;
 	CHECK(getrlimit(RLIMIT_NOFILE, &original) == 0);
@@ -2853,6 +3168,19 @@ static BOOL test_context_lifecycle(xfContext* xfc)
 	CHECK(restored == 0);
 	CHECK(!initialized && !other.xfRail && !other.rail && !rail.custom);
 #endif
+	/* The icon cache is the last resource acquired before publication. Its failure
+	 * releases everything acquired before and binds neither the channel nor updates. */
+	rdpSettings* settings = other.common.context.settings;
+	const UINT32 iconCaches = freerdp_settings_get_uint32(settings, FreeRDP_RemoteAppNumIconCaches);
+	const UINT32 iconEntries =
+	    freerdp_settings_get_uint32(settings, FreeRDP_RemoteAppNumIconCacheEntries);
+	CHECK(freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppNumIconCaches, UINT32_MAX));
+	CHECK(freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppNumIconCacheEntries, UINT32_MAX));
+	const int cacheInitialized = xf_rail_init(&other, &rail);
+	CHECK(freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppNumIconCaches, iconCaches));
+	CHECK(freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppNumIconCacheEntries, iconEntries));
+	CHECK(!cacheInitialized && !other.xfRail && !other.rail && !rail.custom);
+	CHECK(!windows.MonitoredDesktop && !rail.ServerLocalMoveSize);
 	for (size_t attempt = 0; attempt < 2; attempt++)
 	{
 		CHECK(xf_rail_init(&other, &rail));
@@ -2882,6 +3210,7 @@ static BOOL test_context_lifecycle(xfContext* xfc)
 		/* Update callbacks outlive the channel; a late order must not use its context. */
 		CHECK(windows.MonitoredDesktop(&other.common.context, &desktopInfo, &desktop));
 		CHECK(xf_rail_geometry_event(&other) == nullptr);
+		CHECK(xf_rail_geometry_timeout(&other, 17) == 17);
 		CHECK(xf_rail_check_local_move(&other));
 		xf_rail_flush_configure_geometry(&other);
 		CHECK(xf_rail_uninit(&other, &rail));
@@ -2905,19 +3234,24 @@ int main(int argc, char* argv[])
 	xfc.log = WLog_Get("com.freerdp.client.x11");
 	xfc.screen = &screen;
 	xfc.depth = 24;
-	xfc.UseXThreads = TRUE;
+	/* The worker and client deadline snapshot must share a real recursive lock. */
+	xfc.UseXThreads = FALSE;
+	xfc.mutex = CreateMutex(nullptr, FALSE, nullptr);
+	CHECK(xfc.mutex);
 	xfc.common.context.update = &update;
 	xfc.common.context.gdi = &gdi;
 	xfc.common.context.settings = freerdp_settings_new(0);
 	CHECK(xfc.common.context.settings);
 	CHECK(xf_rail_init(&xfc, &rail));
 	railInitialized = TRUE;
-	/* The initial one-shot makes the Unix descriptor valid before an idle wait. */
-	CHECK(WaitForSingleObject(xfc.xfRail->geometryTimer, 1000) == WAIT_OBJECT_0);
+	CHECK(xf_rail_geometry_event(&xfc));
+	CHECK(xf_rail_geometry_timeout(&xfc, INFINITE) == INFINITE);
+	CHECK(WaitForSingleObject(xf_rail_geometry_event(&xfc), 0) == WAIT_TIMEOUT);
 	appWindow.windowId = 0x300d0;
 	appWindow.xfc = &xfc;
 	appWindow.surfaceId = UINT32_MAX;
 	CHECK(HashTable_Insert(xfc.xfRail->windows, &appWindow.windowId, &appWindow));
+	CHECK(map_window_handle(&xfc, &appWindow));
 	appWindow.is_mapped = TRUE;
 	appWindow.windowOffsetX = 48;
 	appWindow.windowWidth = 395;
@@ -2938,11 +3272,16 @@ int main(int argc, char* argv[])
 			{ "late-reply-before-tile", test_late_reply_before_tile },
 			{ "late-tile-delivery", test_late_tile_delivery },
 			{ "completed-server-move", test_completed_server_move },
+			{ "resized-tile-late-reply", test_resized_tile_late_reply },
+			{ "reply-during-request", test_reply_during_request },
 			{ "keyboard-completion-error", test_keyboard_completion_error },
 			{ "retry-recovery", test_retry_recovery },
 			{ "refused-release", test_refused_move_release },
 			{ "show-transition", test_state_transition_deadline },
 			{ "idle-deadline", test_owned_geometry_deadline },
+			{ "wait-timeout", test_geometry_wait_timeout },
+			{ "earlier-deadline", test_geometry_earlier_deadline },
+			{ "desktop-mode-wait", test_geometry_desktop_mode_wait },
 			{ "mouse-modifiers", test_mouse_modifier_balance },
 			{ "invalid-mode", test_unknown_move_type },
 			{ "focus-during-move", test_focus_during_move },
@@ -2997,6 +3336,9 @@ int main(int argc, char* argv[])
 	CHECK(test_replace_pending_size(&xfc));
 	CHECK(test_state_transition_deadline(&xfc));
 	CHECK(test_owned_geometry_deadline(&xfc));
+	CHECK(test_geometry_wait_timeout(&xfc));
+	CHECK(test_geometry_earlier_deadline(&xfc));
+	CHECK(test_geometry_desktop_mode_wait(&xfc));
 	CHECK(test_unknown_move_type(&xfc));
 	CHECK(test_mouse_modifier_balance(&xfc));
 	CHECK(test_context_lifecycle(&xfc));
@@ -3011,5 +3353,7 @@ out:
 	appWindow.xfc = nullptr;
 	rail.custom = nullptr;
 	freerdp_settings_free(xfc.common.context.settings);
+	if (xfc.mutex)
+		CloseHandle(xfc.mutex);
 	return result;
 }

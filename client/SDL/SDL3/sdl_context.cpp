@@ -77,9 +77,8 @@ SdlContext::SdlContext(rdpContext* context)
 	_args.push_back({ sdl_allow_screensaver, COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse,
 	                  nullptr, -1, nullptr,
 	                  "Allow local screensaver to activate (default: on for RemoteApp)" });
-	/* BoolValueTrue does not compile in C++, any non null default means on */
-	_args.push_back({ sdl_connection_dialog, COMMAND_LINE_VALUE_BOOL, nullptr, "on", nullptr, -1,
-	                  nullptr, "the connection dialog with progress and errors" });
+	_args.push_back({ sdl_connection_dialog, COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue,
+	                  nullptr, -1, nullptr, "the connection dialog with progress and errors" });
 	_args.push_back({ sdl_info, COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1,
 	                  nullptr,
 	                  "the stats and info overlay from the start (its hotkey SDL_Info, default "
@@ -177,6 +176,7 @@ int SdlContext::join()
 
 void SdlContext::cleanup()
 {
+	_rail.cleanup();
 	std::unique_lock lock(_critical);
 	_windows.clear();
 	_dialog.destroy();
@@ -1530,6 +1530,9 @@ bool SdlContext::handleEvent(const SDL_DisplayEvent& ev)
 		_rail.noteUsableBoundsChanged(ev.displayID);
 #endif
 
+	if ((ev.type == SDL_EVENT_DISPLAY_ADDED) || (ev.type == SDL_EVENT_DISPLAY_REMOVED))
+		_rail.noteDisplaysChanged();
+
 	switch (ev.type)
 	{
 		case SDL_EVENT_DISPLAY_REMOVED: // Can't show details for this one...
@@ -2525,7 +2528,7 @@ Uint64 SdlContext::rendererAdd(UINT64 mappingId, IWTSBitmapRendererCallback* cal
 bool SdlContext::rendererFrame(Uint64 id, const BYTE* data, UINT32 width, UINT32 height,
                                LONG stride)
 {
-	if (stride <= 0)
+	if ((width == 0) || (height == 0) || (stride <= 0))
 		return false;
 
 	{
@@ -2546,7 +2549,7 @@ bool SdlContext::rendererFrame(Uint64 id, const BYTE* data, UINT32 width, UINT32
 			try
 			{
 				auto& ptr = r.pixels.at(offset);
-				std::ignore = r.pixels.at(end);
+				std::ignore = r.pixels.at(end - 1);
 				memcpy(&ptr, &data[dataoffset], row);
 			}
 			catch (std::out_of_range& ex)

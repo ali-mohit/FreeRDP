@@ -25,6 +25,7 @@
 
 #include <X11/X.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 #include "xf_types.h"
 
@@ -130,6 +131,7 @@ struct xf_app_window
 	BOOL completionGeometryReported;
 	BOOL completionGeometryAcknowledged;
 	xfWindowGeometry completionGeometry;
+	xfWindowGeometry supersededGeometry; /* report replaced by completionGeometry */
 	/* A real reparented ConfigureNotify needs a current root/size snapshot. */
 	BOOL configureGeometryPending;
 	/* Pending work is linked under the connection's X11 lock. */
@@ -193,11 +195,11 @@ typedef struct xf_rail_icon_cache xfRailIconCache;
 typedef struct
 {
 	wHashTable* windows;
+	XContext windowContext;
 	xfRailIconCache* iconCache;
 	struct xf_input_watch* inputWatches;
 	UINT64 geometryGeneration;
-	HANDLE geometryTimer;
-	BOOL geometryTimerReady;
+	HANDLE geometryEvent;
 	xfAppWindow* geometryPending;
 	UINT32 activeWindowId;
 	UINT64 localMoveWindowId;
@@ -232,6 +234,7 @@ BOOL xf_rail_adjust_position(xfContext* xfc, xfAppWindow* appWindow, BOOL* redra
 
 BOOL xf_rail_has_resize_margins(const xfAppWindow* appWindow);
 
+WINPR_ATTR_NODISCARD
 BOOL xf_rail_window_can_resize(const xfAppWindow* appWindow);
 
 void xf_rail_update_window_style(xfAppWindow* appWindow, UINT32 style, UINT32 extendedStyle);
@@ -266,6 +269,9 @@ WINPR_ATTR_NODISCARD
 BOOL xf_rail_check_local_move(xfContext* xfc);
 
 HANDLE xf_rail_geometry_event(xfContext* xfc);
+
+WINPR_ATTR_NODISCARD
+DWORD xf_rail_geometry_timeout(xfContext* xfc, DWORD timeout);
 void xf_rail_begin_state_transition(xfContext* xfc, xfAppWindow* appWindow);
 void xf_rail_schedule_geometry(xfContext* xfc, xfAppWindow* appWindow, UINT32 delayMs);
 void xf_rail_cancel_geometry(xfContext* xfc, xfAppWindow* appWindow);

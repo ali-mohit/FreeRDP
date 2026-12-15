@@ -441,40 +441,46 @@ BOOL xf_rail_sync_configure_geometry(xfContext* xfc, xfAppWindow* appWindow)
 	return FALSE;
 }
 
-/* Waitable timers only signal the client loop: no timer callback acquires X11
- * or RAIL locks. This also avoids inversion with the core timer-entry lock. */
-static void xf_rail_rearm_geometry_timer(xfContext* xfc)
+DWORD xf_rail_geometry_timeout(xfContext* xfc, DWORD timeout)
 {
-	if (!xfc->xfRail || !xfc->xfRail->geometryTimer)
-		return;
-	UINT64 earliest = UINT64_MAX;
-	for (xfAppWindow* w = xfc->xfRail->geometryPending; w; w = w->geometryNext)
-		earliest = MIN(earliest, w->geometryDeadline);
-	if (earliest == UINT64_MAX)
+	xf_lock_x11(xfc);
+	if (!xfc->xfRail)
 	{
-		(void)CancelWaitableTimer(xfc->xfRail->geometryTimer);
-		return;
+		xf_unlock_x11(xfc);
+		return timeout;
 	}
-	const UINT64 now = winpr_GetTickCount64NS();
-	const UINT64 ticks = earliest > now ? (earliest - now + 99) / 100 : 1;
-	const LARGE_INTEGER due = { .QuadPart = -(INT64)ticks };
-	xfc->xfRail->geometryTimerReady =
-	    SetWaitableTimer(xfc->xfRail->geometryTimer, &due, 0, nullptr, nullptr, FALSE);
-	if (!xfc->xfRail->geometryTimerReady)
+	/* Reset and snapshot under the scheduling lock. Work queued after this
+	 * snapshot leaves the event signalled, even before the loop starts waiting.
+	 * Geometry runs on the client thread, not under a core timer callback lock. */
+	if (!ResetEvent(xfc->xfRail->geometryEvent))
 	{
-		WLog_Print(xfc->log, WLOG_ERROR, "Failed to schedule pending window geometry");
+		WLog_Print(xfc->log, WLOG_ERROR, "Failed to reset pending window geometry event");
 		if (xfc->common.context.rdp)
 			(void)freerdp_abort_connect_context(&xfc->common.context);
 	}
+	UINT64 earliest = UINT64_MAX;
+	for (xfAppWindow* w = xfc->xfRail->geometryPending; w; w = w->geometryNext)
+		earliest = MIN(earliest, w->geometryDeadline);
+	/* The loop flushes geometry only in RemoteApp mode. Work queued before the
+	 * server left it waits for its return; a due deadline must not spin the loop. */
+	if (xfc->remote_app && xfc->xfRail->geometryPending)
+	{
+		const UINT64 now = winpr_GetTickCount64NS();
+		const UINT64 remaining = earliest > now ? earliest - now : 0;
+		/* Round up without overflowing or turning a long finite wait into INFINITE. */
+		const UINT64 milliseconds = remaining / 1000000ULL + (remaining % 1000000ULL != 0);
+		timeout = MIN(timeout, (DWORD)MIN(milliseconds, INFINITE - 1ULL));
+	}
+	xf_unlock_x11(xfc);
+	return timeout;
 }
 
 HANDLE xf_rail_geometry_event(xfContext* xfc)
 {
-	/* Keep the initialized timer in the wait set even while idle. A channel
+	/* Keep the event in the wait set even while idle. A channel
 	 * thread can enqueue work after the client has constructed that set. */
 	xf_lock_x11(xfc);
-	HANDLE event =
-	    (xfc->xfRail && xfc->xfRail->geometryTimerReady) ? xfc->xfRail->geometryTimer : nullptr;
+	HANDLE event = xfc->xfRail ? xfc->xfRail->geometryEvent : nullptr;
 	xf_unlock_x11(xfc);
 	return event;
 }
@@ -489,12 +495,13 @@ void xf_rail_begin_state_transition(xfContext* xfc, xfAppWindow* appWindow)
 void xf_rail_schedule_geometry(xfContext* xfc, xfAppWindow* appWindow, UINT32 delayMs)
 {
 	xf_lock_x11(xfc);
-	if (!xfc->xfRail || !xfc->xfRail->geometryTimer)
+	if (!xfc->xfRail)
 	{
 		xf_unlock_x11(xfc);
 		return;
 	}
 	const UINT64 deadline = winpr_GetTickCount64NS() + (UINT64)delayMs * 1000000ULL;
+	const BOOL changed = !appWindow->geometryQueued || deadline < appWindow->geometryDeadline;
 	if (!appWindow->geometryQueued)
 	{
 		appWindow->geometryDeadline = deadline;
@@ -505,7 +512,12 @@ void xf_rail_schedule_geometry(xfContext* xfc, xfAppWindow* appWindow, UINT32 de
 	}
 	else
 		appWindow->geometryDeadline = MIN(appWindow->geometryDeadline, deadline);
-	xf_rail_rearm_geometry_timer(xfc);
+	if (changed && !SetEvent(xfc->xfRail->geometryEvent))
+	{
+		WLog_Print(xfc->log, WLOG_ERROR, "Failed to signal pending window geometry");
+		if (xfc->common.context.rdp)
+			(void)freerdp_abort_connect_context(&xfc->common.context);
+	}
 	xf_unlock_x11(xfc);
 }
 
@@ -527,7 +539,6 @@ void xf_rail_cancel_geometry(xfContext* xfc, xfAppWindow* appWindow)
 	appWindow->geometryQueued = FALSE;
 	appWindow->geometryNext = nullptr;
 	appWindow->geometryDeadline = 0;
-	xf_rail_rearm_geometry_timer(xfc);
 	xf_unlock_x11(xfc);
 }
 
@@ -698,7 +709,6 @@ void xf_rail_flush_configure_geometry(xfContext* xfc)
 		w->geometryNext = nullptr;
 		w->geometryDeadline = 0;
 	}
-	xf_rail_rearm_geometry_timer(xfc);
 	xf_unlock_x11(xfc);
 	for (size_t index = 0; index < count; index++)
 	{
@@ -984,6 +994,7 @@ BOOL xf_rail_adjust_position(xfContext* xfc, xfAppWindow* appWindow, BOOL* redra
 			{
 				if (xf_rail_send_window_move(xfc, appWindow, nullptr))
 				{
+					appWindow->supersededGeometry = appWindow->completionGeometry;
 					appWindow->completionGeometry = current;
 					appWindow->completionGeometryReported = TRUE;
 					appWindow->completionGeometryAcknowledged = FALSE;
@@ -1264,6 +1275,7 @@ BOOL xf_rail_end_local_move(xfContext* xfc, xfAppWindow* appWindow)
 	appWindow->completionGeometry = (xfWindowGeometry){
 		.x = appWindow->x, .y = appWindow->y, .width = appWindow->width, .height = appWindow->height
 	};
+	appWindow->supersededGeometry = appWindow->completionGeometry;
 	xf_rail_schedule_geometry(xfc, appWindow, 0);
 	xf_keyboard_reconcile(xfc);
 	WLog_Print(xfc->log, WLOG_DEBUG,
@@ -1381,6 +1393,13 @@ static void window_state_log_style_int(wLog* log, const WINDOW_STATE_ORDER* wind
 	}
 }
 
+static BOOL xf_rail_is_geometry(const xfWindowGeometry* geometry, INT64 x, INT64 y, INT64 width,
+                                INT64 height)
+{
+	return geometry->x == x && geometry->y == y && geometry->width == width &&
+	       geometry->height == height;
+}
+
 /* RemoteApp Core Protocol Extension */
 WINPR_ATTR_NODISCARD
 static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo,
@@ -1477,13 +1496,19 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 	                                                                 : appWindow->windowOffsetX;
 	const INT32 nextY = (fieldFlags & WINDOW_ORDER_FIELD_WND_OFFSET) ? windowState->windowOffsetY
 	                                                                 : appWindow->windowOffsetY;
+	BOOL supersededReply = FALSE;
 	if (appWindow->localMoveGeometryTime &&
 	    (fieldFlags & (WINDOW_ORDER_FIELD_WND_OFFSET | WINDOW_ORDER_FIELD_WND_SIZE)))
 	{
 		const xfWindowGeometry* completed = &appWindow->completionGeometry;
-		const BOOL matchesCompletion = nextX == completed->x && nextY == completed->y &&
-		                               nextWidth == completed->width &&
-		                               nextHeight == completed->height;
+		const BOOL matchesCompletion =
+		    xf_rail_is_geometry(completed, nextX, nextY, nextWidth, nextHeight);
+		/* The WM can tile the window right after its bounds were reported. Then
+		 * a late reply to those bounds must not undo the tile. */
+		const BOOL tiled =
+		    !appWindow->serverConfigure && !appWindow->windowGeometryPending &&
+		    (appWindow->x != nextX || appWindow->y != nextY ||
+		     appWindow->width != (INT64)nextWidth || appWindow->height != (INT64)nextHeight);
 		const BOOL changed =
 		    nextX != appWindow->windowOffsetX || nextY != appWindow->windowOffsetY ||
 		    nextWidth != appWindow->windowWidth || nextHeight != appWindow->windowHeight;
@@ -1491,7 +1516,10 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 		 * Once acknowledged, a distinct server rectangle is a new authoritative
 		 * update, not another echo to suppress or overwrite with old local bounds. */
 		if (matchesCompletion)
+		{
 			appWindow->completionGeometryAcknowledged = TRUE;
+			supersededReply = tiled;
+		}
 		else if (appWindow->completionGeometryAcknowledged && changed &&
 		         !appWindow->windowGeometryPending && !appWindow->configureGeometryPending &&
 		         appWindow->local_move.state != LMS_STARTING &&
@@ -1500,13 +1528,16 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 			appWindow->localMoveGeometryTime = 0;
 			appWindow->completionGeometryAcknowledged = FALSE;
 		}
+		else
+			supersededReply = tiled && xf_rail_is_geometry(&appWindow->supersededGeometry, nextX,
+			                                               nextY, nextWidth, nextHeight);
 	}
-	/* A matching reply does not acknowledge the WM's final configure: RAIL has
-	 * no shared sequence number for these events. Keep completion ownership to
-	 * its bounded deadline even if the reply currently matches. Size changes
-	 * must still apply immediately to stay in sync with the graphics surface. */
+	/* RAIL replies and WM events share no sequence number. Keep completion
+	 * ownership to its bounded deadline even if a reply matches. Server sizes are
+	 * recorded at once and distinct ones also applied, but the echo of a
+	 * superseded report must not undo newer WM bounds. */
 	const BOOL adjustedSize =
-	    (fieldFlags & WINDOW_ORDER_FIELD_WND_SIZE) &&
+	    !supersededReply && (fieldFlags & WINDOW_ORDER_FIELD_WND_SIZE) &&
 	    (appWindow->width != (INT64)nextWidth || appWindow->height != (INT64)nextHeight);
 	const BOOL awaitingGeometry =
 	    appWindow->localMoveGeometryTime && !adjustedSize &&
@@ -1661,6 +1692,7 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 	 * request to the previous normal size. */
 	if (fieldFlags & (WINDOW_ORDER_STATE_NEW | WINDOW_ORDER_FIELD_STYLE))
 		xf_SetWindowStyle(xfc, appWindow, appWindow->dwStyle, appWindow->dwExStyle);
+	/* A show order can restore a window whose size changed while it was minimized. */
 	if (fieldFlags & (WINDOW_ORDER_STATE_NEW | WINDOW_ORDER_FIELD_STYLE |
 	                  WINDOW_ORDER_FIELD_WND_SIZE | WINDOW_ORDER_FIELD_SHOW))
 		xf_UpdateWindowSizeHints(xfc, appWindow);
@@ -1684,16 +1716,24 @@ static BOOL xf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 			appWindow->stateGeometryPending = FALSE;
 		if (appWindow->local_move.state != LMS_NOT_ACTIVE)
 			appWindow->serverGeometryPending = TRUE;
+		/* An older request still in flight would replace bounds that only match
+		 * for now. xf_MoveWindow supersedes it or skips a duplicate. */
+		const BOOL replaceRequest =
+		    appWindow->windowGeometryPending &&
+		    !xf_rail_is_geometry(&appWindow->requestedGeometry, appWindow->windowOffsetX,
+		                         appWindow->windowOffsetY, appWindow->windowWidth,
+		                         appWindow->windowHeight);
 		/*
 		 * The rail server like to set the window to a small size when it is minimized even though
 		 * it is hidden in some cases this can cause the window not to restore back to its original
 		 * size. Therefore we don't update our local window when that rail window state is minimized
 		 */
-		if ((appWindow->rail_state != WINDOW_SHOW_MINIMIZED) && !awaitingGeometry)
+		if ((appWindow->rail_state != WINDOW_SHOW_MINIMIZED) &&
+		    (!awaitingGeometry || replaceRequest))
 		{
 			const BOOL maximized = (appWindow->dwStyle & WS_MAXIMIZE) != 0;
 			/* Leave maximized windows to the WM, which honors the work area. */
-			if (maximized || (appWindow->x == (INT64)appWindow->windowOffsetX &&
+			if (maximized || (!replaceRequest && appWindow->x == (INT64)appWindow->windowOffsetX &&
 			                  appWindow->y == (INT64)appWindow->windowOffsetY &&
 			                  appWindow->width == (INT64)appWindow->windowWidth &&
 			                  appWindow->height == (INT64)appWindow->windowHeight))
@@ -2232,13 +2272,14 @@ static UINT xf_rail_server_local_move_size(RailClientContext* context,
 		           appWindow->windowId, localMoveSize->posX, localMoveSize->posY,
 		           appWindow->local_move.state);
 		const BOOL completedLocally = appWindow->local_move.state == LMS_TERMINATING;
-		const BOOL redraw = xf_EndLocalMoveSize(xfc, appWindow);
+		BOOL redraw = xf_EndLocalMoveSize(xfc, appWindow);
 		appWindow->serverMoveActive = FALSE;
-		if (usePosition && (!completedLocally || !appWindow->localMoveGeometryTime))
-			(void)xf_MoveWindow(
-			    xfc, appWindow, localMoveSize->posX, localMoveSize->posY,
-			    sized ? WINPR_ASSERTING_INT_CAST(int, appWindow->windowWidth) : appWindow->width,
-			    sized ? WINPR_ASSERTING_INT_CAST(int, appWindow->windowHeight) : appWindow->height);
+		if (usePosition && (!completedLocally || !appWindow->localMoveGeometryTime) &&
+		    xf_MoveWindow(
+		        xfc, appWindow, localMoveSize->posX, localMoveSize->posY,
+		        sized ? WINPR_ASSERTING_INT_CAST(int, appWindow->windowWidth) : appWindow->width,
+		        sized ? WINPR_ASSERTING_INT_CAST(int, appWindow->windowHeight) : appWindow->height))
+			redraw = TRUE;
 		const UINT64 windowId = appWindow->windowId;
 		const UINT32 surfaceId = appWindow->surfaceId;
 		xf_rail_return_window(appWindow, FALSE, FALSE);
@@ -2469,15 +2510,8 @@ int xf_rail_init(xfContext* xfc, RailClientContext* rail)
 	context->windows = HashTable_New(TRUE);
 	if (!context->windows)
 		goto fail;
-	context->geometryTimer = CreateWaitableTimer(nullptr, FALSE, nullptr);
-	if (!context->geometryTimer)
-		goto fail;
-	/* WinPR/Unix creates the descriptor lazily on the first arm. Initialize
-	 * it before the client loop can add the timer to its wait set. */
-	const LARGE_INTEGER initialDue = { .QuadPart = -1 };
-	context->geometryTimerReady =
-	    SetWaitableTimer(context->geometryTimer, &initialDue, 0, nullptr, nullptr, FALSE);
-	if (!context->geometryTimerReady)
+	context->geometryEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!context->geometryEvent)
 		goto fail;
 
 	if (!HashTable_SetHashFunction(context->windows, rail_window_key_hash))
@@ -2487,6 +2521,9 @@ int xf_rail_init(xfContext* xfc, RailClientContext* rail)
 	context->iconCache = RailIconCache_New(xfc->log, xfc->common.context.settings);
 	if (!context->iconCache)
 		goto fail;
+	/* Maps managed and resize-margin X11 handles to their window, see
+	 * xf_AppWindowFromX11WindowFrom. Entries are removed with their X11 windows. */
+	context->windowContext = XUniqueContext();
 
 	/* Publish only initialized resources. Channel callbacks keep their existing
 	 * xfContext binding; backend state belongs to the private RAIL context. */
@@ -2500,32 +2537,11 @@ int xf_rail_init(xfContext* xfc, RailClientContext* rail)
 	rail->ServerMinMaxInfo = xf_rail_server_min_max_info;
 	rail->ServerLanguageBarInfo = xf_rail_server_language_bar_info;
 	rail->ServerGetAppIdResponse = xf_rail_server_get_appid_response;
-	xfc->railWindowContext = XUniqueContext();
-	xfc->railWindows = HashTable_New(TRUE);
-
-	if (!xfc->railWindows)
-		goto fail;
-
-	if (!HashTable_SetHashFunction(xfc->railWindows, rail_window_key_hash))
-		goto fail;
-	{
-		wObject* obj = HashTable_KeyObject(xfc->railWindows);
-		obj->fnObjectEquals = rail_window_key_equals;
-	}
-	{
-		wObject* obj = HashTable_ValueObject(xfc->railWindows);
-		obj->fnObjectFree = rail_window_free;
-	}
-	xfc->railIconCache = RailIconCache_New(xfc->log, xfc->common.context.settings);
-
-	if (!xfc->railIconCache)
-		goto fail;
-
 	xf_unlock_x11(xfc);
 	return 1;
 fail:
-	if (context->geometryTimer)
-		CloseHandle(context->geometryTimer);
+	if (context->geometryEvent)
+		CloseHandle(context->geometryEvent);
 	HashTable_Free(context->windows);
 	RailIconCache_Free(context->iconCache);
 	free(context);
@@ -2548,12 +2564,12 @@ int xf_rail_uninit(xfContext* xfc, RailClientContext* rail)
 	xfRailContext* context = xfc->xfRail;
 	context->localMoveWindowId = 0;
 	context->geometryPending = nullptr;
-	if (context->geometryTimer)
+	if (context->geometryEvent)
 	{
-		(void)CancelWaitableTimer(context->geometryTimer);
-		CloseHandle(context->geometryTimer);
-		context->geometryTimer = nullptr;
-		context->geometryTimerReady = FALSE;
+		/* Static channel disconnect runs on the client thread, outside its wait.
+		 * The X11 lock excludes channel-thread scheduling during teardown. */
+		CloseHandle(context->geometryEvent);
+		context->geometryEvent = nullptr;
 	}
 
 	if (xfc->rail)

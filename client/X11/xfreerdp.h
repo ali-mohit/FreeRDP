@@ -239,6 +239,7 @@ struct xf_context
 	Atom NET_NUMBER_OF_DESKTOPS;
 	Atom NET_CURRENT_DESKTOP;
 	Atom NET_WORKAREA;
+	Atom NET_CLIENT_LIST_STACKING;
 
 	Atom NET_SUPPORTED;
 	Atom NET_SUPPORTING_WM_CHECK;
@@ -301,9 +302,6 @@ struct xf_context
 
 	RailClientContext* rail;
 	xfRailContext* xfRail;
-	wHashTable* railWindows;
-	XContext railWindowContext; /* X11 window handle -> xfAppWindow of railWindows */
-	xfRailIconCache* railIconCache;
 	/* gdi's DeleteSurface, wrapped with software GDI to detach RemoteApp windows */
 	pcRdpgfxDeleteSurface gdiDeleteSurface;
 

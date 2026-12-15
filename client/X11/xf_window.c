@@ -1140,7 +1140,7 @@ BOOL xf_AppWindowCreate(xfContext* xfc, xfAppWindow* appWindow)
 		return FALSE;
 
 	/* Allows xf_AppWindowFromX11Window to map the handle back without a scan of all windows */
-	if (XSaveContext(xfc->display, appWindow->handle, xfc->railWindowContext,
+	if (XSaveContext(xfc->display, appWindow->handle, xfc->xfRail->windowContext,
 	                 (XPointer)appWindow) != 0)
 		return FALSE;
 
@@ -1462,6 +1462,16 @@ void xf_UpdateWindowInputRegion(xfContext* xfc, xfAppWindow* appWindow)
 		                  0, InputOnly, CopyFromParent, CWOverrideRedirect | CWEventMask, &attrs);
 		if (!appWindow->inputHandle)
 			return;
+		/* Margin input belongs to the owner: map the helper like the managed handle (see
+		 * xf_AppWindowFromX11WindowFrom). Without the mapping it would receive input that no
+		 * window handles, so do not keep it. */
+		if (XSaveContext(xfc->display, appWindow->inputHandle, xfc->xfRail->windowContext,
+		                 (XPointer)appWindow) != 0)
+		{
+			XDestroyWindow(xfc->display, appWindow->inputHandle);
+			appWindow->inputHandle = 0;
+			return;
+		}
 	}
 	XRectangle rects[4] = WINPR_C_ARRAY_INIT;
 	int count = 0;
@@ -1503,6 +1513,25 @@ hide:
 		appWindow->inputMapped = FALSE;
 	}
 #endif
+}
+
+void xf_RestackWindowInputRegions(xfContext* xfc)
+{
+	WINPR_ASSERT(xfc);
+	if (!xfc->xfRail || !xfc->xfRail->windows)
+		return;
+	xf_lock_x11(xfc);
+	ULONG_PTR* keys = nullptr;
+	const size_t count = HashTable_GetKeys(xfc->xfRail->windows, &keys);
+	for (size_t i = 0; i < count; i++)
+	{
+		xfAppWindow* appWindow = xf_rail_get_window(xfc, *(UINT64*)keys[i], FALSE, TRUE);
+		if (appWindow && appWindow->inputMapped)
+			xf_UpdateWindowInputRegion(xfc, appWindow);
+		xf_rail_return_window(appWindow, FALSE, TRUE);
+	}
+	free(keys);
+	xf_unlock_x11(xfc);
 }
 
 void xf_StartLocalMoveSize(xfContext* xfc, xfAppWindow* appWindow, int direction, int x, int y)
@@ -1961,8 +1990,12 @@ void xf_DestroyWindow(xfContext* xfc, xfAppWindow* appWindow)
 	if (appWindow->handle)
 	{
 		if (appWindow->inputHandle)
+		{
+			(void)XDeleteContext(xfc->display, appWindow->inputHandle, xfc->xfRail->windowContext);
 			XDestroyWindow(xfc->display, appWindow->inputHandle);
-		(void)XDeleteContext(xfc->display, appWindow->handle, xfc->railWindowContext);
+			appWindow->inputHandle = 0;
+		}
+		(void)XDeleteContext(xfc->display, appWindow->handle, xfc->xfRail->windowContext);
 		LogDynAndXUnmapWindow(xfc->log, xfc->display, appWindow->handle);
 		LogDynAndXDestroyWindow(xfc->log, xfc->display, appWindow->handle);
 	}
@@ -2023,24 +2056,15 @@ xfAppWindow* xf_AppWindowFromX11WindowFrom(xfContext* xfc, Window wnd, BOOL have
 		xfAppWindowsUnlockFrom(xfc, haveX11Lock, file, fkt, line);
 		return nullptr;
 	}
-	size_t count = HashTable_GetKeys(xfc->xfRail->windows, &pKeys);
 
-	/* Called for every X11 event: look the handle up directly (see xf_AppWindowCreate)
-	 * instead of walking all windows, their number is controlled by the server. */
-	if (XFindContext(xfc->display, wnd, xfc->railWindowContext, &data) == 0)
+	/* Called for every X11 event: look the handle up directly instead of walking all windows,
+	 * their number is controlled by the server. Managed handles and their resize-margin input
+	 * helpers both map to the owning window (see xf_AppWindowCreate and
+	 * xf_UpdateWindowInputRegion). */
+	if (XFindContext(xfc->display, wnd, xfc->xfRail->windowContext, &data) == 0)
 	{
-		xfAppWindow* appWindow = get_windowUnlocked(xfc, *(UINT64*)pKeys[index]);
-
-		if (!appWindow)
-		{
-			xfAppWindowsUnlockFrom(xfc, haveX11Lock, file, fkt, line);
-			free(pKeys);
-			return nullptr;
-		}
-
-		if ((appWindow->handle == wnd) || (appWindow->inputHandle && appWindow->inputHandle == wnd))
-		{
-			free(pKeys);
+		xfAppWindow* appWindow = WINPR_PACKED_ALIGN_CAST(xfAppWindow*, data);
+		if (appWindow)
 			return appWindow;
 	}
 

@@ -1,5 +1,10 @@
 /* FreeRDP: Licensed under the Apache License, Version 2.0. */
+/* RTLD_NEXT */
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#endif
 #include <freerdp/config.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/shape.h>
@@ -24,6 +29,22 @@ static BOOL observeStateRequests;
 static BOOL stateLimitsValid = TRUE;
 static unsigned stateRequests;
 static XClientMessageEvent activationMessage;
+static BOOL failNextSave;
+static Window failedSave;
+
+/* Fails the next handle mapping on request; every other one reaches Xlib. */
+int XSaveContext(Display* display, XID rid, XContext context, const char* data)
+{
+	if (failNextSave)
+	{
+		failNextSave = FALSE;
+		failedSave = rid;
+		return XCNOMEM;
+	}
+	typedef int (*save_context_fn)(Display*, XID, XContext, const char*);
+	save_context_fn save = WINPR_FUNC_PTR_CAST(dlsym(RTLD_NEXT, "XSaveContext"), save_context_fn);
+	return save ? save(display, rid, context, data) : XCNOMEM;
+}
 
 Status XSendEvent(Display* display, Window destination, Bool propagate, long mask, XEvent* event)
 {
@@ -133,8 +154,13 @@ static BOOL redirected_geometry_requests(xfContext* xfc, xfAppWindow* window, Di
 	window->height = 420;
 	XMoveResizeWindow(wm, window->handle, 0, 0, 500, 420);
 	XSync(wm, False);
-	(void)xf_MoveWindow(xfc, window, 0, 0, 122, 32);
-	(void)xf_MoveWindow(xfc, window, 0, 0, 500, 420);
+	/* Both requests are queued for the WM: a repaint follows only once a size is observed. */
+	const BOOL shrinkRepaint = xf_MoveWindow(xfc, window, 0, 0, 122, 32);
+	CHECK(!shrinkRepaint && window->windowGeometryPending &&
+	      (window->requestedGeometry.width == 122) && (window->requestedGeometry.height == 32));
+	const BOOL restoreRepaint = xf_MoveWindow(xfc, window, 0, 0, 500, 420);
+	CHECK(!restoreRepaint && (window->requestedGeometry.width == 500) &&
+	      (window->requestedGeometry.height == 420));
 	XSync(display, False);
 	unsigned requests = 0;
 	XEvent event = WINPR_C_ARRAY_INIT;
@@ -255,7 +281,9 @@ static BOOL resize_window(xfContext* xfc, xfAppWindow* window, Display* injector
 	 * restored when the bounded owned interval drains, without extra input. */
 	for (unsigned i = 0; i < 25 && window->localMoveGeometryTime; i++)
 	{
-		CHECK(WaitForSingleObject(xf_rail_geometry_event(xfc), 1000) == WAIT_OBJECT_0);
+		const DWORD timeout = xf_rail_geometry_timeout(xfc, 1000);
+		const DWORD status = WaitForSingleObject(xf_rail_geometry_event(xfc), timeout);
+		CHECK(status == WAIT_OBJECT_0 || status == WAIT_TIMEOUT);
 		xf_rail_flush_configure_geometry(xfc);
 	}
 	CHECK(!window->localMoveGeometryTime);
@@ -713,7 +741,9 @@ static BOOL maximized_shape_updates(xfContext* xfc, xfAppWindow* window)
 	 * scenario. A server reply no longer retires its WM ownership early. */
 	for (unsigned i = 0; i < 25 && window->localMoveGeometryTime; i++)
 	{
-		CHECK(WaitForSingleObject(xf_rail_geometry_event(xfc), 1000) == WAIT_OBJECT_0);
+		const DWORD timeout = xf_rail_geometry_timeout(xfc, 1000);
+		const DWORD status = WaitForSingleObject(xf_rail_geometry_event(xfc), timeout);
+		CHECK(status == WAIT_OBJECT_0 || status == WAIT_TIMEOUT);
 		xf_rail_flush_configure_geometry(xfc);
 	}
 	CHECK(!window->localMoveGeometryTime);
@@ -791,6 +821,63 @@ static BOOL maximized_shape_updates(xfContext* xfc, xfAppWindow* window)
 	return TRUE;
 out:
 	return FALSE;
+}
+
+/* Fixture windows are mapped like xf_AppWindowCreate maps its managed handles. */
+static BOOL map_window_handle(xfContext* xfc, xfAppWindow* window)
+{
+	return XSaveContext(xfc->display, window->handle, xfc->xfRail->windowContext,
+	                    (const char*)window) == 0;
+}
+
+static xfAppWindow* margin_window(xfContext* xfc, UINT64 id, int x, int y, int width, int height)
+{
+	xfAppWindow* window = calloc(1, sizeof(*window));
+	if (!window)
+		return nullptr;
+	window->xfc = xfc;
+	window->windowId = id;
+	window->surfaceId = UINT32_MAX;
+	window->shmid = -1;
+	window->x = window->windowOffsetX = x;
+	window->y = window->windowOffsetY = y;
+	window->width = width;
+	window->height = height;
+	window->windowWidth = (UINT32)width;
+	window->windowHeight = (UINT32)height;
+	window->is_mapped = TRUE;
+	window->rail_state = window->showState = WINDOW_SHOW;
+	window->resizeMarginXKnown = window->resizeMarginYKnown = TRUE;
+	window->resizeMarginLeft = window->resizeMarginRight = 7;
+	window->resizeMarginBottom = 7;
+	xf_rail_update_window_style(window, WS_VISIBLE | WS_CAPTION | WS_SIZEBOX, 0);
+	window->handle = XCreateSimpleWindow(xfc->display, DefaultRootWindow(xfc->display), x, y,
+	                                     (unsigned)width, (unsigned)height, 0, 0, 0);
+	if (!window->handle || !HashTable_Insert(xfc->xfRail->windows, &window->windowId, window))
+	{
+		if (window->handle)
+			XDestroyWindow(xfc->display, window->handle);
+		free(window);
+		return nullptr;
+	}
+	/* From here on the window table owns the window and its X11 resources. */
+	if (!map_window_handle(xfc, window))
+	{
+		const BOOL deleted = xf_rail_del_window(xfc, id);
+		WINPR_UNUSED(deleted);
+		return nullptr;
+	}
+	XSelectInput(xfc->display, window->handle, ButtonPressMask | ButtonReleaseMask);
+	XMapRaised(xfc->display, window->handle);
+	XSync(xfc->display, False);
+	return window;
+}
+
+static BOOL lookup_is(xfContext* xfc, Window handle, const xfAppWindow* expected)
+{
+	xfAppWindow* found = xf_AppWindowFromX11Window(xfc, handle, FALSE);
+	xf_rail_return_window(found, FALSE, FALSE);
+	return found == expected;
 }
 
 static Window pointer_target(Display* display, Window root)
@@ -924,6 +1011,24 @@ static BOOL transparent_resize_margins(xfContext* xfc, xfAppWindow* window, Disp
 	xf_UpdateWindowInputRegion(xfc, window);
 	XSync(display, False);
 	CHECK(pointer_target(display, root) == window->inputHandle);
+	/* A WM can raise a window above the frame but keep the unmanaged helper on
+	 * top. The helper must then return to its owner. */
+	XWindowChanges raised = { .sibling = window->inputHandle, .stack_mode = Below };
+	XConfigureWindow(display, foreground, CWSibling | CWStackMode, &raised);
+	XSync(display, False);
+	CHECK(pointer_target(display, root) == window->inputHandle);
+	const XEvent restacked = { .xproperty = { .type = PropertyNotify,
+		                                      .window = root,
+		                                      .atom = xfc->NET_CLIENT_LIST_STACKING,
+		                                      .state = PropertyNewValue } };
+	CHECK(xf_event_process(&instance, &restacked));
+	XSync(display, False);
+	const BOOL followsOwner = pointer_target(display, root) == foreground;
+	CHECK(followsOwner);
+	XLowerWindow(display, foreground);
+	CHECK(xf_event_process(&instance, &restacked));
+	XSync(display, False);
+	CHECK(pointer_target(display, root) == window->inputHandle);
 
 	/* A WM can lower or hide only its frame. Dispatch the actual ancestor
 	 * events; no client configure or explicit region refresh is involved. */
@@ -996,6 +1101,75 @@ out:
 	return result;
 }
 
+static BOOL created_window_owner(xfContext* xfc)
+{
+	/* The managed handle of a created window maps to it without the fixture registration
+	 * used above, and the mapping goes away with the window. */
+	xfAppWindow* window = calloc(1, sizeof(*window));
+	if (!window)
+		return FALSE;
+	window->xfc = xfc;
+	window->windowId = 0x300f0;
+	window->x = 30;
+	window->y = 40;
+	window->width = 200;
+	window->height = 120;
+	window->surfaceId = UINT32_MAX;
+	const BOOL created = xf_AppWindowCreate(xfc, window);
+	const Window handle = window->handle;
+	const BOOL found = created && handle && lookup_is(xfc, handle, window);
+	xf_DestroyWindow(xfc, window);
+	return found && lookup_is(xfc, handle, nullptr);
+}
+
+static BOOL failed_mapping(xfContext* xfc)
+{
+	/* A window whose managed handle cannot be mapped is not created. */
+	failNextSave = TRUE;
+	xfAppWindow* window = xf_rail_add_window(xfc, 0x30100, 30, 40, 200, 120, UINT32_MAX);
+	if (window || failNextSave || !lookup_is(xfc, failedSave, nullptr))
+		return FALSE;
+	window = xf_rail_get_window(xfc, 0x30100, FALSE, FALSE);
+	if (window)
+	{
+		xf_rail_return_window(window, FALSE, FALSE);
+		return FALSE;
+	}
+
+	/* A helper that cannot be mapped is destroyed and its owner stays intact. */
+	window = xf_rail_add_window(xfc, 0x30101, 30, 40, 200, 120, UINT32_MAX);
+	if (!window)
+		return FALSE;
+	const Window handle = window->handle;
+	window->rail_state = window->showState = WINDOW_SHOW;
+	window->is_mapped = TRUE;
+	window->resizeMarginXKnown = window->resizeMarginYKnown = TRUE;
+	window->resizeMarginLeft = window->resizeMarginRight = window->resizeMarginBottom = 7;
+	xf_rail_update_window_style(window, WS_VISIBLE | WS_CAPTION | WS_SIZEBOX, 0);
+	XMapWindow(xfc->display, handle);
+	XSync(xfc->display, False);
+	failNextSave = TRUE;
+	xf_UpdateWindowInputRegion(xfc, window);
+	const Window failedHelper = failedSave;
+	const BOOL unwound =
+	    !failNextSave && (failedHelper != handle) && !window->inputHandle && !window->inputMapped;
+	xf_rail_return_window(window, FALSE, FALSE);
+	if (!unwound || !lookup_is(xfc, failedHelper, nullptr) || !lookup_is(xfc, handle, window))
+		return FALSE;
+
+	/* A later update maps the helper, and deleting the window removes both mappings. */
+	window = xf_rail_get_window(xfc, 0x30101, FALSE, FALSE);
+	if (!window)
+		return FALSE;
+	xf_UpdateWindowInputRegion(xfc, window);
+	const Window helper = window->inputHandle;
+	const BOOL mapped = helper && window->inputMapped;
+	xf_rail_return_window(window, FALSE, FALSE);
+	if (!mapped || !lookup_is(xfc, helper, window) || !xf_rail_del_window(xfc, 0x30101))
+		return FALSE;
+	return lookup_is(xfc, helper, nullptr) && lookup_is(xfc, handle, nullptr);
+}
+
 static BOOL deleted_margin_owner(xfContext* xfc)
 {
 	BOOL inserted = FALSE;
@@ -1020,17 +1194,23 @@ static BOOL deleted_margin_owner(xfContext* xfc)
 	CHECK(window->handle);
 	CHECK(HashTable_Insert(xfc->xfRail->windows, &window->windowId, window));
 	inserted = TRUE;
+	CHECK(map_window_handle(xfc, window));
 	XMapWindow(xfc->display, window->handle);
 	XSync(xfc->display, False);
 	xf_UpdateWindowInputRegion(xfc, window);
 	CHECK(window->inputMapped);
 	const Window input = window->inputHandle;
 	const Window handle = window->handle;
+	/* Both handles map to the same borrowed owner; an unknown handle maps to none. */
+	CHECK(lookup_is(xfc, handle, window) && lookup_is(xfc, input, window));
+	CHECK(lookup_is(xfc, DefaultRootWindow(xfc->display), nullptr));
 	xfc->appWindow = window;
 	CHECK(xf_rail_del_window(xfc, window->windowId));
 	inserted = FALSE;
 	window = nullptr;
 	CHECK(!xfc->appWindow);
+	/* Neither mapping outlives the window. */
+	CHECK(lookup_is(xfc, handle, nullptr) && lookup_is(xfc, input, nullptr));
 	Window root = None;
 	Window parent = None;
 	Window* children = nullptr;
@@ -1059,6 +1239,59 @@ out:
 	return result;
 }
 
+/* The resize margin of the foreground application overlaps the content of another one. A
+ * press there belongs to the foreground owner, through its input helper's own mapping. */
+static BOOL overlapping_margin_owner(xfContext* xfc, Display* injector)
+{
+	BOOL result = FALSE;
+	Display* display = xfc->display;
+	const Window root = DefaultRootWindow(display);
+	XEvent event = WINPR_C_ARRAY_INIT;
+	freerdp instance = { .context = &xfc->common.context };
+	xfAppWindow* background = margin_window(xfc, 0x300e0, 700, 600, 400, 250);
+	xfAppWindow* foreground =
+	    background ? margin_window(xfc, 0x300e1, 1000, 650, 200, 150) : nullptr;
+	CHECK(background && foreground);
+	xf_UpdateWindowInputRegion(xfc, foreground);
+	CHECK(foreground->inputHandle && foreground->inputMapped);
+	CHECK(lookup_is(xfc, foreground->inputHandle, foreground));
+	CHECK(lookup_is(xfc, background->handle, background));
+
+	XTestFakeMotionEvent(injector, -1, 996, 700, CurrentTime);
+	XSync(injector, False);
+	CHECK(pointer_target(display, root) == foreground->inputHandle);
+	xfc->xfRail->activeWindowId = 0;
+	activatedWindow = 0;
+	const unsigned before = presses;
+	XTestFakeButtonEvent(injector, Button1, True, CurrentTime);
+	XSync(injector, False);
+	XSync(display, False);
+	CHECK(XCheckTypedWindowEvent(display, foreground->inputHandle, ButtonPress, &event));
+	CHECK(xf_event_process(&instance, &event));
+	CHECK(presses == before + 1 && activatedWindow == foreground->windowId);
+	CHECK(pressX == 996 && pressY == 700);
+	XTestFakeButtonEvent(injector, Button1, False, CurrentTime);
+	XSync(injector, False);
+	XSync(display, False);
+	CHECK(XCheckTypedWindowEvent(display, foreground->inputHandle, ButtonRelease, &event));
+	CHECK(xf_event_process(&instance, &event));
+	CHECK(!XCheckTypedWindowEvent(display, background->handle, ButtonPress, &event));
+	result = TRUE;
+out:
+	if (foreground)
+	{
+		const BOOL deleted = xf_rail_del_window(xfc, foreground->windowId);
+		WINPR_UNUSED(deleted);
+	}
+	if (background)
+	{
+		const BOOL deleted = xf_rail_del_window(xfc, background->windowId);
+		WINPR_UNUSED(deleted);
+	}
+	XSync(display, False);
+	return result;
+}
+
 int main(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -1083,6 +1316,7 @@ int main(int argc, char* argv[])
 	xfc.UseXThreads = TRUE;
 	xfc.log = WLog_Get("com.freerdp.client.x11.test");
 	xfc.NET_WM_MOVERESIZE = XInternAtom(display, "_NET_WM_MOVERESIZE", False);
+	xfc.NET_CLIENT_LIST_STACKING = XInternAtom(display, "_NET_CLIENT_LIST_STACKING", False);
 	xfc.common.context.update = &update;
 	xfc.common.context.gdi = &gdi;
 	xfc.common.context.settings = freerdp_settings_new(0);
@@ -1103,6 +1337,7 @@ int main(int argc, char* argv[])
 	window.windowHeight = 300;
 	window.resizeMarginXKnown = window.resizeMarginYKnown = TRUE;
 	CHECK(HashTable_Insert(xfc.xfRail->windows, &window.windowId, &window));
+	CHECK(map_window_handle(&xfc, &window));
 	XSelectInput(display, window.handle, ButtonPressMask | ButtonReleaseMask);
 	XMapWindow(display, window.handle);
 	XMapWindow(display, frame);
@@ -1123,7 +1358,10 @@ int main(int argc, char* argv[])
 	CHECK(window_state_limits(&xfc, &window));
 	CHECK(maximized_shape_updates(&xfc, &window));
 	CHECK(transparent_resize_margins(&xfc, &window, injector, frame));
+	CHECK(overlapping_margin_owner(&xfc, injector));
 	CHECK(deleted_margin_owner(&xfc));
+	CHECK(created_window_owner(&xfc));
+	CHECK(failed_mapping(&xfc));
 	result = 0;
 out:
 	if (initialized)

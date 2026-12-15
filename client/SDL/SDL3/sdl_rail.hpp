@@ -50,6 +50,8 @@ class SdlRail
 	explicit SdlRail(SdlContext* context);
 	~SdlRail();
 
+	void cleanup();
+
 	SdlRail(const SdlRail&) = delete;
 	SdlRail(SdlRail&&) = delete;
 	SdlRail& operator=(const SdlRail&) = delete;
@@ -92,6 +94,7 @@ class SdlRail
 	/* Local focus change: send ClientActivate, like xf FocusIn/FocusOut. */
 	void handleFocus(SDL_WindowID id, bool gained);
 	void handleDisplayChanged(SDL_WindowID id, SDL_DisplayID display);
+	void noteDisplaysChanged();
 	void noteUsableBoundsChanged(SDL_DisplayID display);
 	void updateCoordinates();
 	/* Activate window on server if not already active. */
@@ -221,7 +224,10 @@ class SdlRail
 
 	/* Shared finalize tail (caller holds _windowsLock): report the final rect to the server and
 	 * adopt it locally. Both the X11 and Wayland completion paths funnel here. */
-	void reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int h);
+	void reportAndAdopt(SdlRailWindow* appWindow, int x, int y, int w, int h,
+	                    bool keepDirty = false);
+	/* Caller holds _windowsLock. */
+	void syncWindowGeometry(SdlRailWindow* w);
 	/* Send ClientWindowMove to server. */
 	void sendClientWindowMove(SdlRailWindow* appWindow, const SDL_Rect& serverRect,
 	                          bool correction = false);
@@ -229,6 +235,7 @@ class SdlRail
 	void followDisplay(SdlRailWindow* appWindow, bool now);
 	void moveToDisplay(SdlRailWindow* appWindow, SDL_DisplayID display);
 	[[nodiscard]] bool monitorRect(SDL_DisplayID display, SDL_Rect& rect) const;
+	[[nodiscard]] bool serverScalesMonitors() const;
 
 	/* MS-RDPERP icon cache slot for cacheId:cacheEntry; nullptr if out of range. cacheId 0xFF =
 	 * "do not cache" scratch slot (the spec says 0xFFFF but the field is one byte). */

@@ -33,6 +33,9 @@ int main(int argc, char* argv[])
 	xfc.drawable = root;
 	xfc.depth = DefaultDepth(display, DefaultScreen(display));
 	xfc.log = WLog_Get("com.freerdp.client.x11.test");
+	/* Geometry updates take the X11 lock. */
+	xfc.mutex = CreateMutex(nullptr, FALSE, nullptr);
+	CHECK(xfc.mutex);
 	XMapWindow(display, window.handle);
 	XMapWindow(display, frame);
 	XSync(display, False);
@@ -71,6 +74,8 @@ int main(int argc, char* argv[])
 	CHECK(window.x == 50 && window.y == 60 && window.width == 410 && window.height == 310);
 	result = 0;
 out:
+	if (xfc.mutex)
+		(void)CloseHandle(xfc.mutex);
 	if (window.pixmap)
 		XFreePixmap(display, window.pixmap);
 	XDestroyWindow(display, frame);

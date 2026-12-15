@@ -9,7 +9,7 @@ endif()
 
 if(XVFB_RUN_EXECUTABLE AND WITH_XEXT AND X11_Xext_FOUND AND X11_Xtst_FOUND)
   add_executable(TestX11RailResize TestX11RailResize.c)
-  target_link_libraries(TestX11RailResize PRIVATE xfreerdp-client ${X11_Xext_LIB} ${X11_Xtst_LIB})
+  target_link_libraries(TestX11RailResize PRIVATE xfreerdp-client ${X11_Xext_LIB} ${X11_Xtst_LIB} ${CMAKE_DL_LIBS})
   add_test(NAME TestX11RailResize COMMAND ${XVFB_RUN_EXECUTABLE} -a -s "-screen 0 1280x1024x24 -nolisten tcp"
                                           $<TARGET_FILE:TestX11RailResize>
   )
@@ -23,6 +23,17 @@ if(XVFB_RUN_EXECUTABLE AND WITH_XRANDR AND X11_Xrandr_FOUND)
                                        $<TARGET_FILE:TestX11Monitor>
   )
 endif()
+
+add_executable(TestX11RailSizeHints TestX11RailSizeHints.c)
+target_link_libraries(TestX11RailSizeHints PRIVATE xfreerdp-client)
+if(XVFB_RUN_EXECUTABLE)
+  add_test(NAME TestX11RailSizeHints COMMAND ${XVFB_RUN_EXECUTABLE} -a -s "-screen 0 640x480x24 -nolisten tcp"
+                                             $<TARGET_FILE:TestX11RailSizeHints>
+  )
+else()
+  add_test(NAME TestX11RailSizeHints COMMAND TestX11RailSizeHints)
+endif()
+set_tests_properties(TestX11RailSizeHints PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
 add_executable(TestX11DeferredAlt TestX11DeferredAlt.c)
 target_link_libraries(TestX11DeferredAlt PRIVATE xfreerdp-client)

@@ -721,6 +721,9 @@ static BOOL xf_event_FocusIn(xfContext* xfc, const XFocusInEvent* event, BOOL ap
 		return TRUE;
 
 	xfc->focused = TRUE;
+	/* RemoteApp focus can return without the FocusOut that releases forwarded keys, for
+	 * example after a window manager keyboard grab consumed their releases. Release the keys
+	 * that are no longer physically held; keys still held stay down. */
 	if (app)
 		xf_keyboard_reconcile(xfc);
 
@@ -1078,6 +1081,14 @@ static BOOL xf_event_PropertyNotify(xfContext* xfc, const XPropertyEvent* event,
 	{
 		if (xfc->remote_app && xfc->rail)
 			return xf_rail_schedule_workarea(xfc);
+	}
+	/* A WM can keep unmanaged windows on top when it raises a window. Then a
+	 * margin helper covers a window which is above the owner of the helper. */
+	if ((event->window == root) && (event->atom == xfc->NET_CLIENT_LIST_STACKING))
+	{
+		if (xfc->remote_app)
+			xf_RestackWindowInputRegions(xfc);
+		return TRUE;
 	}
 
 	/*
