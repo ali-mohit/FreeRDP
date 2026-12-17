@@ -566,6 +566,16 @@ BOOL xf_keyboard_action_script_init(xfContext* xfc)
 	WINPR_ASSERT(xfc);
 
 	xf_keyboard_action_script_free(xfc);
+
+	char* val = getConfigOption(TRUE, "isActionScriptAllowed");
+
+	/* We default to enabled if there is no global config file. */
+	xfc->isActionScriptAllowed = !val || (_stricmp(val, "true") == 0);
+	free(val);
+
+	if (!xfc->isActionScriptAllowed)
+		return TRUE;
+
 	xfc->keyCombinations = ArrayList_New(TRUE);
 
 	if (!xfc->keyCombinations)
@@ -1106,7 +1116,7 @@ void xf_keyboard_reconcile(xfContext* xfc)
 	XQueryKeymap(xfc->display, physical);
 	for (size_t code = 0; code < ARRAYSIZE(xfc->KeyboardState); code++)
 	{
-		if (!xfc->KeyboardState[code] || (physical[code / 8] & (1U << (code % 8))))
+		if (!xfc->KeyboardState[code] || (physical[code / 8] & (1 << (code % 8))))
 			continue;
 		XKeyEvent event = { .type = KeyRelease,
 			                .display = xfc->display,

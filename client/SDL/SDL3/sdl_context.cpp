@@ -630,6 +630,12 @@ bool SdlContext::updateWindowList()
 	if (freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
 		return true;
 
+	/* No window (not created yet, or already gone): nothing to measure. An empty list would
+	 * clear the monitor array, and the display channel's timer would then send a layout
+	 * without any monitor. Keep the layout there is. */
+	if (_windows.empty())
+		return true;
+
 	std::vector<rdpMonitor> list;
 	list.reserve(_windows.size());
 	for (const auto& win : _windows)
@@ -1142,10 +1148,12 @@ bool SdlContext::addDisplayWindow(SDL_DisplayID id)
 
 bool SdlContext::removeDisplayWindow(SDL_DisplayID id)
 {
-	for (auto& w : _windows)
+	for (auto it = _windows.begin(); it != _windows.end();)
 	{
-		if (w.second.displayIndex() == id)
-			_windows.erase(w.first);
+		if (it->second.displayIndex() == id)
+			it = _windows.erase(it);
+		else
+			++it;
 	}
 	return true;
 }

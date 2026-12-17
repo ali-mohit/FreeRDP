@@ -206,6 +206,11 @@ static inline BOOL shadow_client_rdpgfx_reset_graphic(rdpShadowClient* client)
 	settings = client->context.settings;
 	WINPR_ASSERT(settings);
 
+	if (!shadow_monitor_layout_apply(
+	        client->server->settings, freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
+	        freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight), settings))
+		return FALSE;
+
 	/* Use the same normalized layout as the Monitor Layout PDU. The raw
 	 * subsystem coordinates are physical desktop coordinates and can be negative;
 	 * settings->MonitorDefArray has the primary monitor at the origin. */
@@ -603,6 +608,21 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL shadow_client_adjust_monitors(freerdp_peer* peer)
+{
+	WINPR_ASSERT(peer);
+
+	rdpShadowClient* client = (rdpShadowClient*)peer->context;
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->server);
+	WINPR_ASSERT(client->server->surface);
+
+	const rdpShadowSurface* surface = client->server->surface;
+	return shadow_monitor_layout_apply(client->server->settings, surface->width, surface->height,
+	                                   client->context.settings);
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL shadow_client_post_connect(freerdp_peer* peer)
 {
 	int authStatus = 0;
@@ -647,9 +667,6 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	          freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
 
-	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
-		return FALSE;
-
 	shadow_client_mark_invalid(client, 0, nullptr);
 	authStatus = -1;
 
@@ -683,6 +700,10 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			return FALSE;
 		}
 	}
+
+	/* Not before the authentication check: the channels start threads and queue PDUs */
+	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
+		return FALSE;
 
 	if (subsystem->ClientConnect)
 	{
@@ -3447,6 +3468,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	WINPR_ASSERT(settings);
 
 	peer->Capabilities = shadow_client_capabilities;
+	peer->AdjustMonitorsLayout = shadow_client_adjust_monitors;
 	peer->PostConnect = shadow_client_post_connect;
 	peer->Activate = shadow_client_activate;
 	peer->Logon = shadow_client_logon;

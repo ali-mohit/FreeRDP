@@ -376,6 +376,7 @@ static UINT rdpgfx_send_caps_advertise_pdu(RdpgfxClientContext* context,
 		return ERROR_BAD_ARGUMENTS;
 
 	memset(gfx->allowedCodecs, FALSE, sizeof(gfx->allowedCodecs));
+	gfx->capsConfirmed = FALSE;
 
 	GENERIC_CHANNEL_CALLBACK* callback = gfx->base.listener_callback->channel_callback;
 
@@ -861,6 +862,7 @@ static UINT rdpgfx_recv_caps_confirm_pdu(GENERIC_CHANNEL_CALLBACK* callback, wSt
 
 	gfx->TotalDecodedFrames = 0;
 	gfx->ConnectionCaps = capsSet;
+	gfx->capsConfirmed = TRUE;
 	if (context)
 		context->ConfirmedCaps = capsSet;
 	{
@@ -2621,6 +2623,26 @@ static UINT rdpgfx_recv_map_surface_to_scaled_window_pdu(GENERIC_CHANNEL_CALLBAC
 	return error;
 }
 
+/* The server confirms our capabilities first, its graphics commands are ignored until then */
+WINPR_ATTR_NODISCARD
+static BOOL checkCommandAllowed(const RDPGFX_PLUGIN* gfx, UINT16 cmdId)
+{
+	if (gfx->capsConfirmed)
+		return TRUE;
+
+	switch (cmdId)
+	{
+		case RDPGFX_CMDID_CAPSCONFIRM:
+		case RDPGFX_CMDID_CAPSRESET:
+		case RDPGFX_CMDID_UNUSED_0014:
+			return TRUE;
+		default:
+			WLog_Print(gfx->base.log, WLOG_WARN, "ignoring %s received before Caps Confirm",
+			           rdpgfx_get_cmd_id_string(cmdId));
+			return FALSE;
+	}
+}
+
 /**
  * Function description
  *
@@ -2655,6 +2677,10 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
 	           header.pduLength);
 
 	rdpgfx_stats_cmdid_event(gfx->context, header.cmdId);
+
+	if (!checkCommandAllowed(gfx, header.cmdId))
+		return CHANNEL_RC_OK;
+
 	switch (header.cmdId)
 	{
 		case RDPGFX_CMDID_WIRETOSURFACE_1:
@@ -2773,8 +2799,11 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
 
 		case RDPGFX_CMDID_CAPSCONFIRM:
 			if ((error = rdpgfx_recv_caps_confirm_pdu(callback, s)))
+			{
 				WLog_Print(gfx->base.log, WLOG_ERROR,
 				           "rdpgfx_recv_caps_confirm_pdu failed with error %" PRIu32 "!", error);
+				break;
+			}
 
 			if ((error = rdpgfx_send_cache_offer(gfx)))
 				WLog_Print(gfx->base.log, WLOG_ERROR,
@@ -3002,6 +3031,7 @@ static UINT rdpgfx_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	}
 
 	free(callback);
+	gfx->capsConfirmed = FALSE;
 	gfx->UnacknowledgedFrames = 0;
 	gfx->TotalDecodedFrames = 0;
 

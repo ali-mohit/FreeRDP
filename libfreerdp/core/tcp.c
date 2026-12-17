@@ -458,11 +458,20 @@ const BIO_METHOD* BIO_s_simple_socket(void)
 
 /* Buffered Socket BIO */
 
+/* The writers of PDUs wait for the xmit buffer to drain (see transport_default_write) or add
+ * nothing before it is empty. Nobody waits for the replies written while reading, e.g. the
+ * TLS 1.3 KeyUpdate response OpenSSL writes for each request of the peer (see BIO_set_replying):
+ * when more than this was added to a buffer that the peer does not let drain, the write fails,
+ * which closes the connection. */
+#define BUFFERED_REPLY_LIMIT (64ULL * 1024ULL)
+
 typedef struct
 {
 	BIO* bufferedBio;
 	BOOL readBlocked;
 	BOOL writeBlocked;
+	BOOL replying;
+	size_t replyBytes; /* replies written since the xmit buffer was last empty */
 	RingBuffer xmitBuffer;
 } WINPR_BIO_BUFFERED_SOCKET;
 
@@ -479,6 +488,9 @@ static int transport_bio_buffered_write(BIO* bio, const char* buf, int num)
 	WINPR_ASSERT(ptr);
 	if (num < 0)
 		return num;
+
+	if (ptr->replying && buf && (num > 0))
+		ptr->replyBytes += (size_t)num;
 
 	ptr->writeBlocked = FALSE;
 	BIO_clear_flags(bio, BIO_FLAGS_WRITE);
@@ -515,6 +527,16 @@ static int transport_bio_buffered_write(BIO* bio, const char* buf, int num)
 
 				if (BIO_should_write(next_bio))
 				{
+					if (ptr->replyBytes > BUFFERED_REPLY_LIMIT)
+					{
+						WLog_ERR(TAG,
+						         "the peer does not read, %" PRIuz " bytes of output are pending",
+						         ringbuffer_used(&ptr->xmitBuffer) - committedBytes);
+						BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
+						ret = -1; /* fatal error */
+						goto out;
+					}
+
 					BIO_set_flags(bio, BIO_FLAGS_WRITE);
 					ptr->writeBlocked = TRUE;
 					goto out; /* EWOULDBLOCK */
@@ -528,6 +550,8 @@ static int transport_bio_buffered_write(BIO* bio, const char* buf, int num)
 			}
 		}
 	}
+
+	ptr->replyBytes = 0;
 
 out:
 	ringbuffer_commit_read_bytes(&ptr->xmitBuffer, committedBytes);
@@ -607,6 +631,11 @@ static long transport_bio_buffered_ctrl(BIO* bio, int cmd, long arg1, void* arg2
 
 		case BIO_C_WRITE_BLOCKED:
 			status = (int)ptr->writeBlocked;
+			break;
+
+		case BIO_C_SET_REPLYING:
+			ptr->replying = (arg1 != 0);
+			status = 1;
 			break;
 
 		default:
@@ -820,6 +849,15 @@ struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, int port, int ai
 	return result;
 }
 
+/* A name that resolves clears the error of an earlier try, except a stop: CONNECT_CANCELLED, set
+ * while this connect runs (a termination signal, a quit), must survive the connect it aborts, or
+ * the client reports a failed connection (and shows an error) instead of the user's stop. */
+static void freerdp_tcp_clear_last_error(rdpContext* context)
+{
+	if (freerdp_get_last_error(context) != FREERDP_ERROR_CONNECT_CANCELLED)
+		freerdp_set_last_error_log(context, FREERDP_ERROR_SUCCESS);
+}
+
 static BOOL freerdp_tcp_is_hostname_resolvable(rdpContext* context, const char* hostname)
 {
 	struct addrinfo* result = freerdp_tcp_resolve_host(hostname, -1, 0);
@@ -831,7 +869,7 @@ static BOOL freerdp_tcp_is_hostname_resolvable(rdpContext* context, const char* 
 		return FALSE;
 	}
 
-	freerdp_set_last_error_log(context, 0);
+	freerdp_tcp_clear_last_error(context);
 	freeaddrinfo(result);
 	return TRUE;
 }
@@ -1297,7 +1335,7 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_DNS_NAME_NOT_FOUND);
 		return -1;
 	}
-	freerdp_set_last_error_log(context, 0);
+	freerdp_tcp_clear_last_error(context);
 
 	/* By default we take the first returned entry.
 	 * If PreferIPv6OverIPv4 = TRUE we reorder addresses by preference:
