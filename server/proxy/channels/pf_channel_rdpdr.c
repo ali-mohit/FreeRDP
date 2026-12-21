@@ -1055,47 +1055,6 @@ static UINT rdpdr_send_emulated_scard_device_remove(pClientContext* pc,
 	return rdpdr_client_send(rdpdr->log, pc, s);
 }
 
-WINPR_ATTR_NODISCARD
-static UINT rdpdr_process_server_device_announce_response(pf_channel_client_context* rdpdr,
-                                                          wStream* s)
-{
-	const UINT16 component = RDPDR_CTYP_CORE;
-	const UINT16 packetid = PAKID_CORE_DEVICE_REPLY;
-	UINT32 deviceID = 0;
-	UINT32 resultCode = 0;
-
-	WINPR_ASSERT(rdpdr);
-	WINPR_ASSERT(s);
-
-	if (!rdpdr_process_server_header(TRUE, rdpdr->log, s, component, packetid, 8))
-		return ERROR_INVALID_DATA;
-
-	Stream_Read_UINT32(s, deviceID);
-	Stream_Read_UINT32(s, resultCode);
-
-	if (deviceID != SCARD_DEVICE_ID)
-	{
-		CLIENT_RX_LOG(rdpdr->log, WLOG_WARN,
-		              "[%s | %s] deviceID mismatch, sent 0x%08" PRIx32 ", changed to 0x%08" PRIx32,
-		              rdpdr_component_string(component), rdpdr_packetid_string(packetid),
-		              SCARD_DEVICE_ID, deviceID);
-	}
-	else if (resultCode != 0)
-	{
-		CLIENT_RX_LOG(rdpdr->log, WLOG_WARN,
-		              "[%s | %s] deviceID 0x%08" PRIx32 " resultCode=0x%08" PRIx32,
-		              rdpdr_component_string(component), rdpdr_packetid_string(packetid), deviceID,
-		              resultCode);
-	}
-	else
-		CLIENT_RX_LOG(rdpdr->log, WLOG_DEBUG,
-		              "[%s | %s] deviceID 0x%08" PRIx32 " resultCode=0x%08" PRIx32
-		              " -> emulated smartcard redirected!",
-		              rdpdr_component_string(component), rdpdr_packetid_string(packetid), deviceID,
-		              resultCode);
-
-	return CHANNEL_RC_OK;
-}
 #endif
 
 WINPR_ATTR_NODISCARD
@@ -2108,8 +2067,8 @@ BOOL pf_channel_rdpdr_server_handle(pServerContext* ps, UINT16 channelId, const 
 #else
 			if (!pf_channel_rdpdr_client_pass_message(ps, channelId, channel_name, s))
 				return FALSE;
-#endif
 			break;
+#endif
 		default:
 		case STATE_SERVER_INITIAL:
 			SERVER_RX_LOG(rdpdr->log, WLOG_WARN, "Invalid state %s",
@@ -2158,6 +2117,7 @@ static PfChannelResult pf_rdpdr_back_data(proxyData* pdata,
                                           const BYTE* xdata, size_t xsize, UINT32 flags,
                                           size_t totalSize)
 {
+	PfChannelResult res = PF_CHANNEL_RESULT_DROP;
 	WINPR_ASSERT(pdata);
 	WINPR_ASSERT(channel);
 
@@ -2165,15 +2125,15 @@ static PfChannelResult pf_rdpdr_back_data(proxyData* pdata,
 	const BOOL rc = pf_channel_rdpdr_client_handle(
 	    pc, WINPR_ASSERTING_INT_CAST(UINT16, channel->back_channel_id), channel->channel_name,
 	    xdata, xsize, flags, totalSize);
+#if defined(WITH_PROXY_EMULATE_SMARTCARD)
+	if (pf_channel_smartcard_client_emulate(pc))
+		res = PF_CHANNEL_RESULT_DROP;
+#endif
 	proxy_data_return_client_context(pdata, pc);
 	if (!rc)
-		return PF_CHANNEL_RESULT_ERROR;
+		res = PF_CHANNEL_RESULT_ERROR;
 
-#if defined(WITH_PROXY_EMULATE_SMARTCARD)
-	if (pf_channel_smartcard_client_emulate((pClientContext*)pdata->pc))
-		return PF_CHANNEL_RESULT_DROP;
-#endif
-	return PF_CHANNEL_RESULT_DROP;
+	return res;
 }
 
 WINPR_ATTR_NODISCARD
@@ -2182,6 +2142,7 @@ static PfChannelResult pf_rdpdr_front_data(proxyData* pdata,
                                            const BYTE* xdata, size_t xsize, UINT32 flags,
                                            size_t totalSize)
 {
+
 	WINPR_ASSERT(pdata);
 	WINPR_ASSERT(channel);
 
@@ -2192,7 +2153,10 @@ static PfChannelResult pf_rdpdr_front_data(proxyData* pdata,
 		return PF_CHANNEL_RESULT_ERROR;
 
 #if defined(WITH_PROXY_EMULATE_SMARTCARD)
-	if (pf_channel_smartcard_client_emulate((pClientContext*)pdata->pc))
+	pClientContext* pc = proxy_data_get_client_context(pdata);
+	const BOOL emu = pf_channel_smartcard_client_emulate(pc);
+	proxy_data_return_client_context(pdata, pc);
+	if (emu)
 		return PF_CHANNEL_RESULT_DROP;
 #endif
 	return PF_CHANNEL_RESULT_DROP;

@@ -217,9 +217,13 @@ static BOOL rdp_client_reset_codecs(rdpContext* context)
 		if (!context->codecs)
 			return FALSE;
 
-		if (!freerdp_client_codecs_prepare(context->codecs,
-		                                   freerdp_settings_get_codecs_flags(settings),
-		                                   settings->DesktopWidth, settings->DesktopHeight))
+		/* Only the codecs of legacy GDI (bitmap updates and surface bits): the graphics pipeline
+		 * has codecs of its own. An H.264 decoder opened here is never used, but holds a device
+		 * on the GPU (and its driver's threads) for the whole session. */
+		const UINT32 codecs = FREERDP_CODEC_INTERLEAVED | FREERDP_CODEC_PLANAR |
+		                      FREERDP_CODEC_NSCODEC | FREERDP_CODEC_REMOTEFX;
+		if (!freerdp_client_codecs_prepare(context->codecs, codecs, settings->DesktopWidth,
+		                                   settings->DesktopHeight))
 			return FALSE;
 
 /* Runtime H264 detection. (only available if dynamic backend loading is defined, or
@@ -227,12 +231,14 @@ static BOOL rdp_client_reset_codecs(rdpContext* context)
  * If no backend is available disable it before the channel is loaded.
  */
 #if defined(WITH_GFX_H264) && (defined(WITH_OPENH264_LOADING) || defined(WITH_H264_WEBCODECS))
-		if (!context->codecs->h264)
+		H264_CONTEXT* probe = h264_context_new(FALSE);
+		if (!probe)
 		{
 			settings->GfxH264 = FALSE;
 			settings->GfxAVC444 = FALSE;
 			settings->GfxAVC444v2 = FALSE;
 		}
+		h264_context_free(probe);
 #endif
 	}
 
@@ -526,8 +532,13 @@ static BOOL rdp_client_disconnect_internal(rdpRdp* rdp, rdpGateway** redirectGat
 
 	/* Leave the active state before the transport goes away: input functions are called from
 	 * other threads and only check the state, so they must stop before rdp_reset() frees the
-	 * transport and fastpath they use. */
-	if (!rdp_client_transition_to_state(rdp, CONNECTION_STATE_INITIAL))
+	 * transport and fastpath they use. An input function that already found the session active
+	 * keeps the input lock until its PDU is written, so the state is changed under that lock:
+	 * taking it waits for that input. It is released again before anything is torn down. */
+	input_lock(rdp->input);
+	const BOOL left = rdp_client_transition_to_state(rdp, CONNECTION_STATE_INITIAL);
+	input_unlock(rdp->input);
+	if (!left)
 		return FALSE;
 
 	if (redirectGateway)

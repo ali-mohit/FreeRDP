@@ -438,6 +438,12 @@ void SdlContext::postDisconnect(freerdp* instance)
 	auto sdl = get_context(instance->context);
 	sdl->setConnected(false);
 
+	/* _primary is a surface over gdi->primary_buffer, which gdi_free() frees: drop it first,
+	 * under the lock the main thread draws with (drawToWindow), as a desktop resize does.
+	 * Without it a draw still queued when the session ends (e.g. the server closes the
+	 * connection right after the first updates) copies from freed memory. */
+	std::unique_lock lock(sdl->_critical);
+	sdl->_primary.reset();
 	gdi_free(instance);
 }
 
@@ -790,6 +796,8 @@ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
 			case sdl::error::DISCONNECT:
 			case sdl::error::LOGOFF:
 			case sdl::error::DISCONNECT_BY_USER:
+			case sdl::error::SERVER_SHUTDOWN:
+			case sdl::error::SERVER_REBOOT:
 			case sdl::error::CONNECT_CANCELLED:
 				break;
 			default:
@@ -1035,16 +1043,19 @@ void SdlContext::updateMonitorDataFromOffsets()
 
 bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects)
 {
+	/* the lock first: postDisconnect() says "not connected", then frees the GDI and the
+	 * surface over its buffer under this lock, so a session that ends during a draw is either
+	 * seen as gone here or waits until the draw is done */
+	std::unique_lock lock(_critical);
 	if (!isConnected())
 		return true;
 
 	auto gdi = context()->gdi;
-	WINPR_ASSERT(gdi);
+	auto surface = _primary.get();
+	if (!gdi || !surface)
+		return true;
 
 	auto size = window.rect();
-
-	std::unique_lock lock(_critical);
-	auto surface = _primary.get();
 
 	if (useLocalScale())
 	{
@@ -1436,6 +1447,13 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 				case SDL_EVENT_WINDOW_RESTORED:
 					_rail.handleRestored(ev.windowID);
 					return true;
+				case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+					/* The compositor applies the state with the next commit. */
+					_rail.invalidateWindow(ev.windowID);
+					return true;
+				case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+					_rail.handleLeaveFullscreen(ev.windowID);
+					return true;
 				case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 					/* Send SC_CLOSE, don't abort the session. */
 					_rail.handleClose(ev.windowID);
@@ -1773,7 +1791,23 @@ SdlInputWindow SdlContext::inputWindowGeometry(SDL_Window* window, SDL_Renderer*
 		SDL_Rect bounds{};
 		if (SDL_GetWindowPosition(window, &bounds.x, &bounds.y) &&
 		    SDL_GetWindowSize(window, &bounds.w, &bounds.h))
-			input.local = bounds;
+		{
+			/* A popup's position is relative to its parent. */
+			const SDL_WindowFlags popup = SDL_WINDOW_TOOLTIP | SDL_WINDOW_POPUP_MENU;
+			bool known = true;
+			for (auto* w = window; known && ((SDL_GetWindowFlags(w) & popup) != 0);)
+			{
+				w = SDL_GetWindowParent(w);
+				int px = 0;
+				int py = 0;
+				known = w && SDL_GetWindowPosition(w, &px, &py);
+				bounds.x += px;
+				bounds.y += py;
+			}
+			/* Unknown: the window keeps its own mapping. */
+			if (known)
+				input.local = bounds;
+		}
 	}
 
 	/* Without a renderer, positions are used as they are. */

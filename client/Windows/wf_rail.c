@@ -281,14 +281,7 @@ static void PrintRailIconInfo(const WINDOW_ORDER_INFO* orderInfo, const ICON_INF
 
 LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	HDC hDC;
-	int x, y;
-	int width;
-	int height;
-	UINT32 xPos;
-	UINT32 yPos;
-	PAINTSTRUCT ps;
-	UINT32 inputFlags;
+	PAINTSTRUCT ps = WINPR_C_ARRAY_INIT;
 	wfContext* wfc = nullptr;
 	rdpInput* input = nullptr;
 	rdpContext* context = nullptr;
@@ -311,11 +304,11 @@ LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (!wfc)
 				return 0;
 
-			hDC = BeginPaint(hWnd, &ps);
-			x = ps.rcPaint.left;
-			y = ps.rcPaint.top;
-			width = ps.rcPaint.right - ps.rcPaint.left + 1;
-			height = ps.rcPaint.bottom - ps.rcPaint.top + 1;
+			HDC hDC = BeginPaint(hWnd, &ps);
+			const int x = ps.rcPaint.left;
+			const int y = ps.rcPaint.top;
+			const int width = ps.rcPaint.right - ps.rcPaint.left + 1;
+			const int height = ps.rcPaint.bottom - ps.rcPaint.top + 1;
 			BitBlt(hDC, x, y, width, height, wfc->primary->hdc, railWindow->x + x,
 			       railWindow->y + y, SRCCOPY);
 			EndPaint(hWnd, &ps);
@@ -327,9 +320,11 @@ LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (!railWindow || !input)
 				return 0;
 
-			xPos = GET_X_LPARAM(lParam) + railWindow->x;
-			yPos = GET_Y_LPARAM(lParam) + railWindow->y;
-			inputFlags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
+			const UINT16 xPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_X_LPARAM(lParam) + railWindow->x));
+			const UINT16 yPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_Y_LPARAM(lParam) + railWindow->y));
+			const UINT16 inputFlags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
 
 			if (input)
 				input->MouseEvent(input, inputFlags, xPos, yPos);
@@ -341,9 +336,11 @@ LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (!railWindow || !input)
 				return 0;
 
-			xPos = GET_X_LPARAM(lParam) + railWindow->x;
-			yPos = GET_Y_LPARAM(lParam) + railWindow->y;
-			inputFlags = PTR_FLAGS_BUTTON1;
+			const UINT16 xPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_X_LPARAM(lParam) + railWindow->x));
+			const UINT16 yPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_Y_LPARAM(lParam) + railWindow->y));
+			const UINT16 inputFlags = PTR_FLAGS_BUTTON1;
 
 			if (input)
 				input->MouseEvent(input, inputFlags, xPos, yPos);
@@ -355,9 +352,11 @@ LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (!railWindow || !input)
 				return 0;
 
-			xPos = GET_X_LPARAM(lParam) + railWindow->x;
-			yPos = GET_Y_LPARAM(lParam) + railWindow->y;
-			inputFlags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON2;
+			const UINT16 xPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_X_LPARAM(lParam) + railWindow->x));
+			const UINT16 yPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_Y_LPARAM(lParam) + railWindow->y));
+			const UINT16 inputFlags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON2;
 
 			if (input)
 				input->MouseEvent(input, inputFlags, xPos, yPos);
@@ -369,9 +368,11 @@ LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (!railWindow || !input)
 				return 0;
 
-			xPos = GET_X_LPARAM(lParam) + railWindow->x;
-			yPos = GET_Y_LPARAM(lParam) + railWindow->y;
-			inputFlags = PTR_FLAGS_BUTTON2;
+			const UINT16 xPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_X_LPARAM(lParam) + railWindow->x));
+			const UINT16 yPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_Y_LPARAM(lParam) + railWindow->y));
+			const UINT16 inputFlags = PTR_FLAGS_BUTTON2;
 
 			if (input)
 				input->MouseEvent(input, inputFlags, xPos, yPos);
@@ -383,9 +384,11 @@ LRESULT CALLBACK wf_RailWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (!railWindow || !input)
 				return 0;
 
-			xPos = GET_X_LPARAM(lParam) + railWindow->x;
-			yPos = GET_Y_LPARAM(lParam) + railWindow->y;
-			inputFlags = PTR_FLAGS_MOVE;
+			const UINT16 xPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_X_LPARAM(lParam) + railWindow->x));
+			const UINT16 yPos =
+			    WINPR_ASSERTING_INT_CAST(UINT16, (GET_Y_LPARAM(lParam) + railWindow->y));
+			const UINT16 inputFlags = PTR_FLAGS_MOVE;
 
 			if (input)
 				input->MouseEvent(input, inputFlags, xPos, yPos);
@@ -421,7 +424,6 @@ static BOOL wf_rail_window_common(rdpContext* context, const WINDOW_ORDER_INFO* 
 {
 	wfRailWindow* railWindow = nullptr;
 	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	UINT32 fieldFlags = orderInfo->fieldFlags;
 	PrintRailWindowState(orderInfo, windowState);
 
@@ -662,7 +664,6 @@ static BOOL wf_rail_window_delete(rdpContext* context, const WINDOW_ORDER_INFO* 
 {
 	wfRailWindow* railWindow = nullptr;
 	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailWindowDelete");
 	railWindow = (wfRailWindow*)HashTable_GetItemValue(wfc->railWindows,
 	                                                   (void*)(UINT_PTR)orderInfo->windowId);
@@ -690,7 +691,6 @@ static BOOL wf_rail_window_icon(rdpContext* context, const WINDOW_ORDER_INFO* or
 	wfRailWindow* railWindow;
 	BITMAPINFOHEADER* bitmapInfoHeader;
 	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailWindowIcon");
 	PrintRailIconInfo(orderInfo, windowIcon->iconInfo);
 	railWindow = (wfRailWindow*)HashTable_GetItemValue(wfc->railWindows,
@@ -786,8 +786,6 @@ static void wf_rail_notify_icon_common(rdpContext* context, const WINDOW_ORDER_I
 static BOOL wf_rail_notify_icon_create(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo,
                                        const NOTIFY_ICON_STATE_ORDER* notifyIconState)
 {
-	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailNotifyIconCreate");
 	wf_rail_notify_icon_common(context, orderInfo, notifyIconState);
 	return TRUE;
@@ -796,8 +794,6 @@ static BOOL wf_rail_notify_icon_create(rdpContext* context, const WINDOW_ORDER_I
 static BOOL wf_rail_notify_icon_update(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo,
                                        const NOTIFY_ICON_STATE_ORDER* notifyIconState)
 {
-	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailNotifyIconUpdate");
 	wf_rail_notify_icon_common(context, orderInfo, notifyIconState);
 	return TRUE;
@@ -805,8 +801,6 @@ static BOOL wf_rail_notify_icon_update(rdpContext* context, const WINDOW_ORDER_I
 
 static BOOL wf_rail_notify_icon_delete(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo)
 {
-	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailNotifyIconDelete");
 	return TRUE;
 }
@@ -814,16 +808,12 @@ static BOOL wf_rail_notify_icon_delete(rdpContext* context, const WINDOW_ORDER_I
 static BOOL wf_rail_monitored_desktop(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo,
                                       const MONITORED_DESKTOP_ORDER* monitoredDesktop)
 {
-	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailMonitorDesktop");
 	return TRUE;
 }
 
 static BOOL wf_rail_non_monitored_desktop(rdpContext* context, const WINDOW_ORDER_INFO* orderInfo)
 {
-	wfContext* wfc = (wfContext*)context;
-	RailClientContext* rail = wfc->rail;
 	WLog_DBG(TAG, "RailNonMonitorDesktop");
 	return TRUE;
 }
@@ -951,10 +941,11 @@ void wf_rail_invalidate_region(wfContext* wfc, REGION16* invalidRegion)
 
 		if (railWindow)
 		{
-			windowRect.left = railWindow->x;
-			windowRect.top = railWindow->y;
-			windowRect.right = railWindow->x + railWindow->width;
-			windowRect.bottom = railWindow->y + railWindow->height;
+			windowRect.left = WINPR_ASSERTING_INT_CAST(UINT16, railWindow->x);
+			windowRect.top = WINPR_ASSERTING_INT_CAST(UINT16, railWindow->y);
+			windowRect.right = WINPR_ASSERTING_INT_CAST(UINT16, railWindow->x + railWindow->width);
+			windowRect.bottom =
+			    WINPR_ASSERTING_INT_CAST(UINT16, railWindow->y + railWindow->height);
 			region16_clear(&windowInvalidRegion);
 			region16_intersect_rect(&windowInvalidRegion, invalidRegion, &windowRect);
 

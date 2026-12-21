@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -92,6 +93,8 @@ class SdlRailWindow
 
 	/* In-flight local state application flag. */
 	[[nodiscard]] bool geomApplyPending() const;
+	[[nodiscard]] bool reportPending() const;
+	[[nodiscard]] bool visible() const;
 	void clearGeomApplyPending();
 
 	/* Deferred completion of server modal move/size loop. */
@@ -110,6 +113,22 @@ class SdlRailWindow
 
 	/* Adopt WM-refused geometry. */
 	[[nodiscard]] bool takeWmOverride(SDL_Rect& outer);
+	/* True once for each server rect that was moved back onto the desktop. */
+	[[nodiscard]] bool noteDesktopClamp(const SDL_Rect& from)
+	{
+		if (SDL_RectsEqual(&from, &_clampedFrom))
+			return false;
+		_clampedFrom = from;
+		return true;
+	}
+	void noteFullscreenLeft()
+	{
+		_fullscreenLeft = true;
+	}
+	[[nodiscard]] bool takeFullscreenLeft()
+	{
+		return std::exchange(_fullscreenLeft, false);
+	}
 
 	/* Visible sub-rects (window-relative); only these are painted so windows on top don't bleed. */
 	void setVisibilityRects(std::vector<SDL_Rect> rects);
@@ -156,6 +175,7 @@ class SdlRailWindow
 	[[nodiscard]] uint64_t owner() const;
 	/* Popup = caption-less transient (menu/dropdown/tooltip); created as an SDL popup. */
 	[[nodiscard]] bool isPopup() const;
+	[[nodiscard]] bool hasSizingBorder() const;
 	/* Full-screen popup treated as a top-level window. */
 	[[nodiscard]] bool isFullscreen() const;
 	/* App window or fullscreen popup without WS_EX_NOACTIVATE (e.g. on-screen keyboards). */
@@ -380,8 +400,14 @@ class SdlRailWindow
 	bool _wmRefused = false;        /* WM refused resize; adopt its geometry (takeWmOverride) */
 	SDL_Rect _wmRefusedOuter = { 0, 0, 0, 0 };
 	SDL_Rect _tileKept = { 0, 0, 0, 0 }; /* local size and server size last reported for a tile */
+	SDL_Rect _clampedFrom = { 0, 0, 0, 0 };
+	/* Left fullscreen: the maximized state may have changed. */
+	bool _fullscreenLeft = false;
 	bool _resizeAnchorRight = false;  /* anchor stale frame to the right edge (left-side resize) */
 	bool _resizeAnchorBottom = false; /* anchor stale frame to the bottom edge (top-side resize) */
+	/* Size last asked of SDL, and a size the compositor gave that is not reported yet. */
+	SDL_Point _askedPoints = { 0, 0 };
+	SDL_Point _unseenPixels = { 0, 0 };
 	/* Timeout deadline for anchored frames during resize completion. */
 	uint64_t _awaitingFrameUntil = 0;
 	/* Deadline for the server's post-restore rect; 0 when none is awaited. */
