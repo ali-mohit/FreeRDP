@@ -269,6 +269,7 @@ BOOL SdlContext::preConnect(freerdp* instance)
 			{
 				if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopScaleFactor, scale))
 					return FALSE;
+				WLog_Print(sdl->getWLog(), WLOG_DEBUG, "core data scale %" PRIu32, scale);
 			}
 
 			/* With /multimon the server also takes each monitor's own scale from the monitor
@@ -1169,6 +1170,44 @@ bool SdlContext::removeDisplayWindow(SDL_DisplayID id)
 	return true;
 }
 
+static void logDisplayMode(wLog* log, SDL_DisplayID id, const char* what,
+                           const SDL_DisplayMode* mode)
+{
+	if (!mode)
+	{
+		WLog_Print(log, WLOG_ERROR, "display %" PRIu32 " %s mode: none (%s)", id, what,
+		           SDL_GetError());
+		return;
+	}
+	WLog_Print(log, WLOG_ERROR,
+	           "display %" PRIu32 " %s mode: %dx%d, pixel density %g, %g Hz, format %s", id, what,
+	           mode->w, mode->h, static_cast<double>(mode->pixel_density),
+	           static_cast<double>(mode->refresh_rate), SDL_GetPixelFormatName(mode->format));
+}
+
+/* What SDL knows of a display, when none could be measured */
+static void logDisplay(wLog* log, SDL_DisplayID id)
+{
+	const char* name = SDL_GetDisplayName(id);
+	WLog_Print(log, WLOG_ERROR, "display %" PRIu32 " '%s', primary %" PRIu32 ", content scale %g",
+	           id, name ? name : "", SDL_GetPrimaryDisplay(),
+	           static_cast<double>(SDL_GetDisplayContentScale(id)));
+	SDL_Rect r = {};
+	if (SDL_GetDisplayBounds(id, &r))
+		WLog_Print(log, WLOG_ERROR, "display %" PRIu32 " bounds %d,%d %dx%d", id, r.x, r.y, r.w,
+		           r.h);
+	else
+		WLog_Print(log, WLOG_ERROR, "display %" PRIu32 " bounds: none (%s)", id, SDL_GetError());
+	if (SDL_GetDisplayUsableBounds(id, &r))
+		WLog_Print(log, WLOG_ERROR, "display %" PRIu32 " usable bounds %d,%d %dx%d", id, r.x, r.y,
+		           r.w, r.h);
+	else
+		WLog_Print(log, WLOG_ERROR, "display %" PRIu32 " usable bounds: none (%s)", id,
+		           SDL_GetError());
+	logDisplayMode(log, id, "desktop", SDL_GetDesktopDisplayMode(id));
+	logDisplayMode(log, id, "current", SDL_GetCurrentDisplayMode(id));
+}
+
 bool SdlContext::detectDisplays()
 {
 	int count = 0;
@@ -1183,15 +1222,17 @@ bool SdlContext::detectDisplays()
 		const auto id = display[x];
 		addOrUpdateDisplay(id);
 	}
-	SDL_free(display);
 
 	/* The monitor setup needs at least one display. */
-	if (_displays.empty())
+	const bool none = _displays.empty();
+	if (none)
 	{
 		WLog_Print(getWLog(), WLOG_ERROR, "none of the %d displays has a usable size", count);
-		return false;
+		for (int x = 0; x < count; x++)
+			logDisplay(getWLog(), display[x]);
 	}
-	return true;
+	SDL_free(display);
+	return !none;
 }
 
 rdpMonitor SdlContext::getDisplay(SDL_DisplayID id) const
@@ -1528,6 +1569,18 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
 				return false;
 			updateWindowInfo();
 			break;
+		case SDL_EVENT_WINDOW_RESTORED:
+			/* SDL draws nothing into a hidden window on iOS and Android (an app in the
+			 * background), the repaint of a resize it got meanwhile included: its picture from
+			 * the client's own copy at once, the server's next frames follow */
+			if (isConnected())
+			{
+				if (!window->fill())
+					return false;
+				if (!drawToWindow(*window))
+					return false;
+			}
+			break;
 		case SDL_EVENT_WINDOW_MOVED:
 		{
 			auto r = window->rect();
@@ -1748,6 +1801,8 @@ SDL_FPoint SdlContext::applyLocalScaling(const SDL_FPoint& val) const
 bool SdlContext::screenToRdp(SDL_WindowID id, const SDL_FPoint& pos, SDL_FPoint& rpos,
                              SDL_FPoint* delta)
 {
+	if (_rail.enabled() && _rail.dragPointer(id, rpos))
+		return true;
 	const auto origin = inputOrigin();
 	std::optional<size_t> source;
 	const auto windows = inputWindows(id, origin, source);
@@ -2183,7 +2238,20 @@ bool SdlContext::redraw(bool suppress) const
 
 	auto gdi = context()->gdi;
 	WINPR_ASSERT(gdi);
-	return gdi_send_suppress_output(gdi, suppress);
+	/* the connection being made again (an iPhone app back from the background, its connection
+	 * gone meanwhile): nothing to tell, the new connection starts with the screen on; the
+	 * drawing goes by the window's state */
+	if (freerdp_get_state(context()) < CONNECTION_STATE_ACTIVE)
+	{
+		gdi->suppressOutput = suppress;
+		return true;
+	}
+	/* only a hint to save the link: a connection that cannot take it is the connection loop's
+	 * to reconnect or end, never this window event's */
+	if (!gdi_send_suppress_output(gdi, suppress))
+		WLog_Print(_log, WLOG_WARN, "the server could not be told to %s the screen's updates",
+		           suppress ? "stop" : "resume");
+	return true;
 }
 
 void SdlContext::setConnected(bool val)
